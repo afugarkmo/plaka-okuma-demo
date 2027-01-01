@@ -930,7 +930,17 @@
     window.addEventListener('offline', updateNetworkPill);
 
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('./sw.js').catch(e => console.warn('SW register failed:', e));
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let swReloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (hadController && !swReloading) {
+          swReloading = true;
+          window.location.reload();
+        }
+      });
+      navigator.serviceWorker.register('./sw.js')
+        .then((reg) => { if (reg && typeof reg.update === 'function') reg.update().catch(() => {}); })
+        .catch(e => console.warn('SW register failed:', e));
     }
 
     $('btnPreloadModels').addEventListener('click', preloadModelsFlow);

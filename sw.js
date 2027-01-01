@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kmo-alpr-demo-shell-v6';
+const CACHE_NAME = 'kmo-alpr-demo-shell-v7';
 const MODEL_CACHE_NAME = 'kmo-alpr-models-v3';
 
 const SHELL_ASSETS = [

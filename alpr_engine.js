@@ -2063,12 +2063,12 @@
 
       if (box) {
         const isSteep = Math.abs(baseAngle) >= 12;
-        const p1PadY = isSteep ? 0.06 : 0.09;
-        // Pass 1: medium-wide crop (deskewed using true rotated dims if tilted!)
+        const p1PadY = isSteep ? 0.06 : 0.07;
+        // Pass 1: tight crop keeps small/medium night digits large & crisp inside 128x64
         const r1 = await this.readSingleCropOnnx(
           sourceCanvas,
           box,
-          { padX: 0.13, padY: p1PadY, angleDeg: baseAngle, rotL, rotH, mode: 'raw' },
+          { padX: 0.07, padY: p1PadY, angleDeg: baseAngle, rotL, rotH, mode: 'raw' },
           {}
         );
         if (r1) allReads.push(r1);
@@ -2078,8 +2078,8 @@
         const onePassSafe = Boolean(
           !isSteep &&
           r1 &&
-          r1.ocrConf >= 0.92 &&
-          r1.minSlotP >= 0.80 &&
+          r1.ocrConf >= 0.94 &&
+          r1.minSlotP >= 0.84 &&
           r1.edits === 0 &&
           r1.edgeClear === true &&
           (
@@ -2090,13 +2090,16 @@
         if (onePassSafe) {
           fastExited = true;
         } else {
-          const pass2List = [{ padX: 0.06, padY: isSteep ? 0.04 : 0.06, angleDeg: baseAngle, rotL, rotH, mode: 'raw' }];
+          // Pass 2: always run inner-plate white-balanced sharpened crop at tight-medium pad
+          const pass2List = [
+            { padX: 0.10, padY: isSteep ? 0.05 : 0.07, angleDeg: baseAngle, rotL, rotH, mode: 'wb-sharp' }
+          ];
           if (isSteep && rotL) {
             pass2List.push({ padX: 0.10, padY: 0.05, angleDeg: baseAngle, rotL, rotH: rotL * 0.22, mode: 'wb-sharp' });
             pass2List.push({ padX: 0.10, padY: 0.06, angleDeg: baseAngle, rotL, rotH: rotL * 0.34, mode: 'wb-sharp' });
           }
           if (!r1 || !r1.edgeClear) {
-            pass2List.push({ padX: 0.20, padY: 0.11, angleDeg: baseAngle, rotL, rotH, mode: 'raw' });
+            pass2List.push({ padX: 0.18, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'wb-sharp' });
           }
           await evalList(pass2List, null);
           curBest = getCurrentBest();
@@ -2114,33 +2117,28 @@
         allReads.length >= 2 &&
         allReads[0].compact === allReads[1].compact &&
         curBest &&
-        curBest.ocrConf >= 0.84 &&
-        curBest.minSlotP >= 0.68
+        curBest.ocrConf >= 0.88 &&
+        curBest.minSlotP >= 0.78
       );
 
-      // Phase 2: fallback lighting/padding variants only on disagreement or low confidence
+      // Phase 2: crisp tie-breaker crops FIRST (avoid shrinking plate horizontally when edges are already clear!)
       if (deepTta && box && !phase1Agreed) {
-        const phase2 = [];
-        if (baseAngle !== 0) {
-          phase2.push({ padX: 0.12, padY: 0.09, angleDeg: 0, mode: 'raw' });
+        const phase2 = [
+          { padX: 0.06, padY: 0.06, angleDeg: baseAngle, rotL, rotH, mode: 'wb-sharp' },
+          { padX: 0.08, padY: 0.07, angleDeg: baseAngle, rotL, rotH, mode: 'contrast' },
+          { padX: 0.08, padY: 0.07, angleDeg: baseAngle, rotL, rotH, mode: 'retinex-glare' }
+        ];
+        if (!curBest || !curBest.edgeClear) {
+          phase2.push({ padX: 0.20, padY: 0.11, angleDeg: baseAngle, rotL, rotH, mode: 'wb-sharp' });
         }
-        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'wb-sharp' });
-        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'retinex-glare' });
-        phase2.push({ padX: 0.23, padY: 0.12, angleDeg: baseAngle, rotL, rotH, mode: 'raw' });
-        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'anti-glare' });
-        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'shadow-lift' });
+        if (baseAngle !== 0) {
+          phase2.push({ padX: 0.08, padY: 0.07, angleDeg: 0, mode: 'wb-sharp' });
+        }
+        phase2.push({ padX: 0.09, padY: 0.08, angleDeg: baseAngle, rotL, rotH, mode: 'shadow-lift' });
+
         await evalList(phase2, () => {
           const b = getCurrentBest();
-          const last = allReads[allReads.length - 1];
-          const gentleCleanHit = Boolean(
-            last &&
-            last._cropOpts &&
-            (last._cropOpts.mode === 'wb-sharp' || last._cropOpts.mode === 'raw') &&
-            last.ocrConf >= 0.96 &&
-            last.minSlotP >= 0.85 &&
-            last.edits === 0
-          );
-          return gentleCleanHit || Boolean(b && b.count >= 2 && b.ocrConf >= 0.88 && b.minSlotP >= 0.72);
+          return Boolean(b && b.count >= 2 && b.sharpCount >= 1 && b.ocrConf >= 0.90 && b.minSlotP >= 0.80);
         });
         curBest = getCurrentBest();
       }
@@ -2209,11 +2207,15 @@
         if (!key) continue;
         let entry = byCompact.get(key);
         if (!entry) {
-          entry = { best: r, count: 0, totalConf: 0, confirmedTr: false, sawBlueStrip: false };
+          entry = { best: r, count: 0, sharpCount: 0, maxMinSlotP: 0, totalConf: 0, confirmedTr: false, sawBlueStrip: false };
           byCompact.set(key, entry);
         }
         entry.count++;
         entry.totalConf += r.ocrConf;
+        if (r.minSlotP > entry.maxMinSlotP) entry.maxMinSlotP = r.minSlotP;
+        const m = (r._cropOpts && r._cropOpts.mode) || 'raw';
+        const px = (r._cropOpts && typeof r._cropOpts.padX === 'number') ? r._cropOpts.padX : 0;
+        if ((m === 'wb-sharp' || m === 'contrast') && px <= 0.12) entry.sharpCount++;
         if (r.hasBlueStrip) entry.sawBlueStrip = true;
         if (r.isForeign === false && r.edits === 0) entry.confirmedTr = true;
         if (r.score > entry.best.score) entry.best = r;
@@ -2228,11 +2230,14 @@
         }
         if (e.sawBlueStrip) base.hasBlueStrip = true;
         const modeName = (base._cropOpts && base._cropOpts.mode) || 'raw';
-        const gentleBonus = (modeName === 'raw' || modeName === 'wb-sharp' || modeName === 'contrast') ? 0.045 : 0;
+        const gentleBonus = ((modeName === 'raw' && e.maxMinSlotP >= 0.84) || modeName === 'wb-sharp' || modeName === 'contrast') ? 0.045 : 0;
+        const sharpBonus = 0.06 * Math.min(2, e.sharpCount);
+        const minSlotBonus = 0.10 * e.maxMinSlotP;
         return {
           ...base,
           count: e.count,
-          rank: base.score + gentleBonus + Math.min(0.22, (e.count - 1) * 0.08) + (base.exact ? 0.05 : 0)
+          sharpCount: e.sharpCount,
+          rank: base.score + gentleBonus + sharpBonus + minSlotBonus + Math.min(0.22, (e.count - 1) * 0.08) + (base.exact ? 0.05 : 0)
         };
       });
 
