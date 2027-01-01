@@ -894,6 +894,77 @@
     return scaled;
   }
 
+  function applyInnerPlateWhiteBalance(d, w, h, pctValue) {
+    const x0 = Math.floor(w * 0.18);
+    const x1 = Math.max(x0 + 1, Math.floor(w * 0.82));
+    const y0 = Math.floor(h * 0.18);
+    const y1 = Math.max(y0 + 1, Math.floor(h * 0.82));
+    const hr = new Uint32Array(256);
+    const hg = new Uint32Array(256);
+    const hb = new Uint32Array(256);
+    let innerCount = 0;
+    for (let y = y0; y < y1; y++) {
+      const row = y * w;
+      for (let x = x0; x < x1; x++) {
+        const idx = (row + x) * 4;
+        hr[d[idx]]++;
+        hg[d[idx + 1]]++;
+        hb[d[idx + 2]]++;
+        innerCount++;
+      }
+    }
+    if (innerCount === 0) return;
+    const target = innerCount * (pctValue || 0.92);
+    const findPct = (hist) => {
+      let cum = 0;
+      for (let v = 0; v < 256; v++) {
+        cum += hist[v];
+        if (cum >= target) return v;
+      }
+      return 255;
+    };
+    const wR = Math.max(85, findPct(hr));
+    const wG = Math.max(85, findPct(hg));
+    const wB = Math.max(85, findPct(hb));
+    const sR = Math.min(2.6, 232 / wR);
+    const sG = Math.min(2.6, 232 / wG);
+    const sB = Math.min(2.6, 232 / wB);
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = Math.min(255, Math.max(0, d[i] * sR));
+      d[i + 1] = Math.min(255, Math.max(0, d[i + 1] * sG));
+      d[i + 2] = Math.min(255, Math.max(0, d[i + 2] * sB));
+    }
+  }
+
+  function applyLuminanceContrastStretch(d, grays, w, h, lowPct, highPct, gamma) {
+    const { pLow, pHigh } = computePercentiles(grays, w, h, lowPct, highPct);
+    const span = Math.max(20, pHigh - pLow);
+    const gm = gamma || 1.0;
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      const yOld = Math.max(1, 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+      let norm = (yOld - pLow) / span;
+      if (norm < 0) norm = 0;
+      else if (norm > 1) norm = 1;
+      const yNew = gm === 1.0 ? (norm * 255) : (Math.pow(norm, gm) * 255);
+      // Scale RGB proportionally by luminance ratio (NO per-channel pLow subtraction -> zero neon clipping!)
+      const ratio = yNew / Math.max(4, yOld);
+      let rr = d[i] * ratio;
+      let gg = d[i + 1] * ratio;
+      let bb = d[i + 2] * ratio;
+      const maxC = Math.max(rr, gg, bb);
+      if (maxC > 255) {
+        // Soft highlight roll-off toward neutral yNew prevents hue clipping
+        const blend = Math.min(1, (maxC - 255) / 80);
+        rr = Math.min(255, rr * (1 - blend) + yNew * blend);
+        gg = Math.min(255, gg * (1 - blend) + yNew * blend);
+        bb = Math.min(255, bb * (1 - blend) + yNew * blend);
+      }
+      d[i] = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
+      d[i + 1] = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
+      d[i + 2] = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
+    }
+  }
+
   function applyRetinexGlareMode(canvas) {
     const w = canvas.width;
     const h = canvas.height;
@@ -901,17 +972,20 @@
     const imgData = ctx.getImageData(0, 0, w, h);
     const d = imgData.data;
     const len = w * h;
+
+    // 1) Neutralize yellow sodium lamp cast using inner plate area (ignores colored bumpers!)
+    applyInnerPlateWhiteBalance(d, w, h, 0.90);
+
     const luma = new Float32Array(len);
     for (let i = 0, p = 0; i < d.length; i += 4, p++) {
       luma[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
     }
 
-    // Fast O(W*H) separable box blur (radius 11) to estimate local illumination map
+    // 2) Fast O(W*H) separable box blur (radius 11) to estimate local illumination map
     const r = Math.min(11, Math.max(3, Math.floor(Math.min(w, h) * 0.22)));
     const tmp = new Float32Array(len);
     const bg = new Float32Array(len);
 
-    // Horizontal sliding sum
     for (let y = 0; y < h; y++) {
       const row = y * w;
       let acc = 0;
@@ -926,7 +1000,6 @@
       }
     }
 
-    // Vertical sliding sum
     for (let x = 0; x < w; x++) {
       let acc = 0;
       let cnt = 0;
@@ -940,31 +1013,25 @@
       }
     }
 
-    // Normalize channels by local illumination so flash hotspot digits turn crisp dark & shadows lift
+    // 3) Normalize by local illumination + gently desaturate (30%) so thin digit strokes stay intact
     const grays = new Uint8Array(len);
     for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-      const scale = 220.0 / Math.max(36.0, bg[p]);
-      const rr = Math.min(255, Math.max(0, d[i] * scale));
-      const gg = Math.min(255, Math.max(0, d[i + 1] * scale));
-      const bb = Math.min(255, Math.max(0, d[i + 2] * scale));
+      const scale = 215.0 / Math.max(42.0, bg[p]);
+      let rr = Math.min(255, Math.max(0, d[i] * scale));
+      let gg = Math.min(255, Math.max(0, d[i + 1] * scale));
+      let bb = Math.min(255, Math.max(0, d[i + 2] * scale));
+      const yVal = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+      rr = rr * 0.70 + yVal * 0.30;
+      gg = gg * 0.70 + yVal * 0.30;
+      bb = bb * 0.70 + yVal * 0.30;
       d[i] = rr;
       d[i + 1] = gg;
       d[i + 2] = bb;
-      grays[p] = Math.round(0.299 * rr + 0.587 * gg + 0.114 * bb);
+      grays[p] = Math.round(yVal);
     }
 
-    // Mild percentile contrast stretch (p03..p97)
-    const { pLow, pHigh } = computePercentiles(grays, w, h, 0.03, 0.97);
-    const span = Math.max(20, pHigh - pLow);
-    const inv = 255 / span;
-    for (let i = 0; i < d.length; i += 4) {
-      let rr = (d[i] - pLow) * inv;
-      let gg = (d[i + 1] - pLow) * inv;
-      let bb = (d[i + 2] - pLow) * inv;
-      d[i] = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
-      d[i + 1] = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
-      d[i + 2] = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
-    }
+    // 4) Luminance-preserving stretch (NO per-channel pLow subtraction -> no radioactive neon yellow/red!)
+    applyLuminanceContrastStretch(d, grays, w, h, 0.02, 0.98, 1.0);
     ctx.putImageData(imgData, 0, 0);
     return canvas;
   }
@@ -1098,54 +1165,21 @@
     const d = imgData.data;
     const len = w * h;
 
-    // Gray-world / 92nd-percentile white balance neutralizes yellow sodium streetlamp cast
-    const hr = new Uint32Array(256);
-    const hg = new Uint32Array(256);
-    const hb = new Uint32Array(256);
-    for (let i = 0; i < d.length; i += 4) {
-      hr[d[i]]++;
-      hg[d[i + 1]]++;
-      hb[d[i + 2]]++;
-    }
-    const pct92 = (hist) => {
-      const target = len * 0.92;
-      let cum = 0;
-      for (let v = 0; v < 256; v++) {
-        cum += hist[v];
-        if (cum >= target) return v;
-      }
-      return 255;
-    };
-    const sR = 235 / Math.max(90, pct92(hr));
-    const sG = 235 / Math.max(90, pct92(hg));
-    const sB = 235 / Math.max(90, pct92(hb));
+    // Sample white balance strictly from inner plate area (ignores red/dark bumpers)
+    applyInnerPlateWhiteBalance(d, w, h, 0.92);
 
     const grays = new Uint8Array(len);
     for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-      const rr = Math.min(255, Math.max(0, d[i] * sR));
-      const gg = Math.min(255, Math.max(0, d[i + 1] * sG));
-      const bb = Math.min(255, Math.max(0, d[i + 2] * sB));
-      d[i] = rr;
-      d[i + 1] = gg;
-      d[i + 2] = bb;
-      grays[p] = Math.round(0.299 * rr + 0.587 * gg + 0.114 * bb);
+      grays[p] = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
     }
 
-    const { pLow, pHigh } = computePercentiles(grays, w, h, 0.03, 0.95);
-    const inv = 255 / Math.max(20, pHigh - pLow);
-    for (let i = 0; i < d.length; i += 4) {
-      let rr = (d[i] - pLow) * inv;
-      let gg = (d[i + 1] - pLow) * inv;
-      let bb = (d[i + 2] - pLow) * inv;
-      d[i] = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
-      d[i + 1] = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
-      d[i + 2] = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
-    }
+    // Luminance-preserving contrast stretch (prevents neon red/yellow channel clipping)
+    applyLuminanceContrastStretch(d, grays, w, h, 0.03, 0.96, 1.0);
 
-    // Crisp unsharp deblur for mild motion blur in night photos
+    // Crisp, halo-free unsharp deblur for mild motion blur in night photos
     const copy = new Uint8ClampedArray(d);
     const stride = w * 4;
-    const sharpAmt = 0.72;
+    const sharpAmt = 0.55;
     for (let y = 1; y < h - 1; y++) {
       for (let x = 1; x < w - 1; x++) {
         const idx = (y * w + x) * 4;
@@ -1184,22 +1218,7 @@
     else if (mode === 'anti-glare') { lowPct = 0.05; highPct = 0.98; gamma = 1.45; sharpAmt = 0.2; }
     else if (mode === 'shadow-lift') { lowPct = 0.02; highPct = 0.94; gamma = 0.68; sharpAmt = 0.25; }
 
-    const { pLow, pHigh } = computePercentiles(grays, w, h, lowPct, highPct);
-    const span = Math.max(20, pHigh - pLow);
-
-    const lut = new Uint8Array(256);
-    for (let i = 0; i < 256; i++) {
-      let norm = (i - pLow) / span;
-      if (norm < 0) norm = 0;
-      else if (norm > 1) norm = 1;
-      lut[i] = Math.round(Math.pow(norm, gamma) * 255);
-    }
-
-    for (let i = 0; i < d.length; i += 4) {
-      d[i] = lut[d[i]];
-      d[i + 1] = lut[d[i + 1]];
-      d[i + 2] = lut[d[i + 2]];
-    }
+    applyLuminanceContrastStretch(d, grays, w, h, lowPct, highPct, gamma);
 
     if (sharpAmt > 0) {
       const copy = new Uint8ClampedArray(d);
@@ -2112,7 +2131,16 @@
         phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'shadow-lift' });
         await evalList(phase2, () => {
           const b = getCurrentBest();
-          return Boolean(b && b.count >= 2 && b.ocrConf >= 0.88 && b.minSlotP >= 0.72);
+          const last = allReads[allReads.length - 1];
+          const gentleCleanHit = Boolean(
+            last &&
+            last._cropOpts &&
+            (last._cropOpts.mode === 'wb-sharp' || last._cropOpts.mode === 'raw') &&
+            last.ocrConf >= 0.96 &&
+            last.minSlotP >= 0.85 &&
+            last.edits === 0
+          );
+          return gentleCleanHit || Boolean(b && b.count >= 2 && b.ocrConf >= 0.88 && b.minSlotP >= 0.72);
         });
         curBest = getCurrentBest();
       }
@@ -2199,10 +2227,12 @@
           base.countryLabel = countryLabelFor('Turkey');
         }
         if (e.sawBlueStrip) base.hasBlueStrip = true;
+        const modeName = (base._cropOpts && base._cropOpts.mode) || 'raw';
+        const gentleBonus = (modeName === 'raw' || modeName === 'wb-sharp' || modeName === 'contrast') ? 0.045 : 0;
         return {
           ...base,
           count: e.count,
-          rank: base.score + Math.min(0.22, (e.count - 1) * 0.08) + (base.exact ? 0.05 : 0)
+          rank: base.score + gentleBonus + Math.min(0.22, (e.count - 1) * 0.08) + (base.exact ? 0.05 : 0)
         };
       });
 
