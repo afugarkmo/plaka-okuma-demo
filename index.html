@@ -11,7 +11,7 @@
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="apple-touch-icon" href="./icon.svg">
-  <link rel="stylesheet" href="./style.css?v=6">
+  <link rel="stylesheet" href="./style.css?v=7">
 </head>
 <body>
   <div class="app-shell">
@@ -85,6 +85,8 @@
             <button type="button" class="chip" data-sample="bg_plate">BG • CB 1234 AB</button>
             <button type="button" class="chip" data-sample="az_plate">AZ • 99 AA 123</button>
             <button type="button" class="chip" data-sample="multi_car">Çoklu Araç Kaza</button>
+            <button type="button" class="chip" data-sample="night_glare">🌙 Gece Flaş Parlaması</button>
+            <button type="button" class="chip" data-sample="night_dark">🌙 Karanlık / Far Gölgesi</button>
           </div>
         </div>
       </section>
@@ -149,6 +151,16 @@
           <span id="liveZoomLabel">1.0x</span>
         </div>
 
+        <div id="liveExpWrap" class="zoom-row hidden">
+          <span>☀️</span>
+          <input type="range" id="liveExpRange" min="-2" max="1.5" step="0.25" value="0">
+          <span id="liveExpLabel">0.0 EV</span>
+        </div>
+
+        <div style="font-size:0.72rem; color:#94a3b8; text-align:center; margin-top:6px;">
+          Gece/flaş çekiminde parlamayı önlemek için plakaya hafif çapraz (15–20°) tutun.
+        </div>
+
         <div class="live-status" id="liveStatusText">Canlı kamera sekmesi kapalı.</div>
 
         <div class="action-grid action-grid-3">
@@ -194,7 +206,7 @@
     integrity="sha384-RPL/K8tc0JVaNWsunkEmCzLeieefvFX2UCRLKLmLVChCI6P+CTKhzqF7VIeCc3Zp" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"
     integrity="sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F" crossorigin="anonymous"></script>
-  <script src="./alpr_engine.js?v=6" charset="utf-8"></script>
-  <script src="./demo_app.js?v=6" charset="utf-8"></script>
+  <script src="./alpr_engine.js?v=7" charset="utf-8"></script>
+  <script src="./demo_app.js?v=7" charset="utf-8"></script>
 </body>
 </html>

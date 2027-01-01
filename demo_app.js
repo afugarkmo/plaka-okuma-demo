@@ -296,6 +296,7 @@
             <div class="badge-row">
               <span class="badge ${countryClass}">${flag} ${esc(r.countryLabel || r.region || 'Bilinmeyen')}${regPct}</span>
               ${!r.isForeign && r.hasBlueStrip ? `<span class="badge badge-metric">TR Şeridi</span>` : ''}
+              ${(r.variantUsed && /(retinex-glare|anti-glare|shadow-lift)/.test(r.variantUsed)) || r.nightRecovered ? `<span class="badge badge-metric">🌙 Gece/Parlama</span>` : ''}
               <span class="badge badge-metric">OCR %${ocrPct}</span>
               <span class="badge badge-metric">Det %${detPct}</span>
               <span class="badge badge-metric">${esc(tiltTxt)}</span>
@@ -380,7 +381,8 @@
         },
         (msg) => setPhotoBusy(true, msg)
       );
-      item.results = res.candidates || [];
+      const nightUsed = Boolean(res.lighting && res.lighting.nightRecoveryUsed);
+      item.results = (res.candidates || []).map(c => ({ ...c, nightRecovered: nightUsed }));
       item.allDetections = res.allDetections || [];
       item.timing = res.timing;
       item.engine = res.engine;
@@ -618,6 +620,25 @@
       drawPlateGraphic(ctx, 90, 220, 440, 100, '34 KMO 1234', 'TR', '#1d4ed8', -6);
       drawPlateGraphic(ctx, 680, 280, 410, 92, 'CB 1234 AB', 'BG', '#1d4ed8', 8);
       drawPlateGraphic(ctx, 360, 500, 360, 82, 'TR AB 123', 'D', '#1d4ed8', 0);
+    } else if (key === 'night_glare') {
+      name = 'Gece Flaş Parlaması • 34 KMO 2027';
+      ctx.fillStyle = '#05070d';
+      ctx.fillRect(0, 0, c.width, c.height);
+      drawPlateGraphic(ctx, 260, 310, 680, 150, '34 KMO 2027', 'TR', '#1d4ed8', 0, '#f1f5f9');
+      // Intense radial flash hotspot washing out right half of retroreflective plate
+      const glare = ctx.createRadialGradient(730, 385, 25, 730, 385, 260);
+      glare.addColorStop(0, 'rgba(255, 255, 255, 0.82)');
+      glare.addColorStop(0.5, 'rgba(255, 255, 255, 0.45)');
+      glare.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = glare;
+      ctx.fillRect(0, 0, c.width, c.height);
+    } else if (key === 'night_dark') {
+      name = 'Karanlık / Far Gölgesi • PB 4567 KH';
+      ctx.fillStyle = '#07090f';
+      ctx.fillRect(0, 0, c.width, c.height);
+      drawPlateGraphic(ctx, 260, 310, 680, 150, 'PB 4567 KH', 'BG', '#1e3a8a', 4, '#5a616d');
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+      ctx.fillRect(0, 0, c.width, c.height);
     }
 
     const thumb = E.downscaleToCanvas(c, 180).toDataURL('image/jpeg', 0.72);
@@ -820,6 +841,15 @@
           $('liveZoomLabel').textContent = `${parseFloat(zr.value).toFixed(1)}x`;
           $('liveZoomWrap').classList.remove('hidden');
         }
+        if (caps.exposureCompensation && typeof caps.exposureCompensation.min === 'number' && typeof caps.exposureCompensation.max === 'number') {
+          const er = $('liveExpRange');
+          er.min = String(Math.max(-2.5, caps.exposureCompensation.min));
+          er.max = String(Math.min(1.5, caps.exposureCompensation.max));
+          er.step = String(caps.exposureCompensation.step || 0.25);
+          er.value = '0';
+          $('liveExpLabel').textContent = '0.0 EV';
+          $('liveExpWrap').classList.remove('hidden');
+        }
       }
 
       $('liveStatusText').textContent = 'Plaka aranıyor — kamerayı araca doğrultun...';
@@ -850,6 +880,7 @@
     if ($('liveLockBanner')) $('liveLockBanner').classList.add('hidden');
     if ($('btnLiveTorch')) $('btnLiveTorch').classList.add('hidden');
     if ($('liveZoomWrap')) $('liveZoomWrap').classList.add('hidden');
+    if ($('liveExpWrap')) $('liveExpWrap').classList.add('hidden');
   }
 
   async function freezeAndDeepAnalyze() {
@@ -935,7 +966,25 @@
         state.torchOn = !state.torchOn;
         await track.applyConstraints({ advanced: [{ torch: state.torchOn }] });
         $('btnLiveTorch').textContent = state.torchOn ? '🔦 Kapat' : '🔦 Fener';
+        // Auto-reduce exposure compensation when torch is ON to prevent blown-out reflective plates
+        const caps = track.getCapabilities ? track.getCapabilities() : null;
+        if (caps && caps.exposureCompensation && typeof caps.exposureCompensation.min === 'number') {
+          const targetEv = state.torchOn ? Math.max(caps.exposureCompensation.min, -1.5) : 0;
+          try {
+            await track.applyConstraints({ advanced: [{ exposureCompensation: targetEv }] });
+            const er = $('liveExpRange');
+            if (er) er.value = String(targetEv);
+            if ($('liveExpLabel')) $('liveExpLabel').textContent = `${targetEv.toFixed(1)} EV`;
+          } catch (evErr) {}
+        }
       } catch (e) {}
+    });
+    $('liveExpRange').addEventListener('input', async (e) => {
+      const ev = parseFloat(e.target.value);
+      $('liveExpLabel').textContent = `${ev.toFixed(1)} EV`;
+      if (!state.stream) return;
+      const track = state.stream.getVideoTracks()[0];
+      try { await track.applyConstraints({ advanced: [{ exposureCompensation: ev }] }); } catch (err) {}
     });
     $('liveZoomRange').addEventListener('input', async (e) => {
       const v = parseFloat(e.target.value);

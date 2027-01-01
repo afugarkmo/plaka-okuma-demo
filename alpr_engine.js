@@ -806,11 +806,167 @@
         const r = data[idx];
         const g = data[idx + 1];
         const b = data[idx + 2];
-        if (b > 80 && (b - r) > 32 && (b - g) > 14) bluePx++;
+        const stdBlue = (b > 80 && (b - r) > 32 && (b - g) > 14);
+        const dimNightBlue = (b > 52 && b > r * 1.28 && b > g * 1.10 && (b - r) > 16);
+        const flashPaleBlue = (b > 175 && (b - r) > 22 && (b - g) > 10);
+        if (stdBlue || dimNightBlue || flashPaleBlue) bluePx++;
       }
       if (bluePx >= colH * 0.38) blueCols++;
     }
     return { hasBlueStrip: blueCols >= 4, blueCols };
+  }
+
+  function analyzeSceneLighting(canvas) {
+    if (!canvas || canvas.width < 16 || canvas.height < 16) {
+      return { meanLuma: 128, darkRatio: 0, blownRatio: 0, isNightOrHighContrast: false };
+    }
+    const w = canvas.width;
+    const h = canvas.height;
+    const stepX = Math.max(1, Math.floor(w / 96));
+    const stepY = Math.max(1, Math.floor(h / 96));
+    const data = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+    let sum = 0;
+    let dark = 0;
+    let blown = 0;
+    let count = 0;
+    for (let y = 0; y < h; y += stepY) {
+      const row = y * w;
+      for (let x = 0; x < w; x += stepX) {
+        const idx = (row + x) * 4;
+        const luma = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+        sum += luma;
+        if (luma < 55) dark++;
+        else if (luma > 235) blown++;
+        count++;
+      }
+    }
+    if (count === 0) return { meanLuma: 128, darkRatio: 0, blownRatio: 0, isNightOrHighContrast: false };
+    const meanLuma = sum / count;
+    const darkRatio = dark / count;
+    const blownRatio = blown / count;
+    const isNightOrHighContrast = (meanLuma < 85) || (darkRatio > 0.45) || (darkRatio > 0.25 && blownRatio > 0.02);
+    return { meanLuma, darkRatio, blownRatio, isNightOrHighContrast };
+  }
+
+  function buildNightRecoveryCanvas(sourceCanvas) {
+    const scaled = downscaleToCanvas(sourceCanvas, 960);
+    const w = scaled.width;
+    const h = scaled.height;
+    const ctx = scaled.getContext('2d', { willReadFrequently: true });
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+
+    // Tone-map: lift deep shadows (gamma 0.58) while expanding contrast inside blown highlights (210..255)
+    const lut = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      let v;
+      if (i <= 210) {
+        v = Math.pow(i / 210, 0.58) * 212;
+      } else {
+        // Compress bright peak subtly & keep detail separated from pure white
+        v = 196 + ((i - 210) / 45) * 52;
+      }
+      lut[i] = v < 0 ? 0 : (v > 255 ? 255 : Math.round(v));
+    }
+
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = lut[d[i]];
+      d[i + 1] = lut[d[i + 1]];
+      d[i + 2] = lut[d[i + 2]];
+    }
+
+    // Mild unsharp pass to make dark/glare edges crisp for YOLO
+    const copy = new Uint8ClampedArray(d);
+    const stride = w * 4;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const idx = (y * w + x) * 4;
+        for (let c = 0; c < 3; c++) {
+          const ctr = copy[idx + c];
+          const avg = (copy[idx - stride + c] + copy[idx + stride + c] + copy[idx - 4 + c] + copy[idx + 4 + c]) * 0.25;
+          const v = ctr + (ctr - avg) * 0.35;
+          d[idx + c] = v < 0 ? 0 : (v > 255 ? 255 : v);
+        }
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return scaled;
+  }
+
+  function applyRetinexGlareMode(canvas) {
+    const w = canvas.width;
+    const h = canvas.height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    const len = w * h;
+    const luma = new Float32Array(len);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      luma[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    }
+
+    // Fast O(W*H) separable box blur (radius 11) to estimate local illumination map
+    const r = Math.min(11, Math.max(3, Math.floor(Math.min(w, h) * 0.22)));
+    const tmp = new Float32Array(len);
+    const bg = new Float32Array(len);
+
+    // Horizontal sliding sum
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let acc = 0;
+      let cnt = 0;
+      for (let x = 0; x <= Math.min(w - 1, r); x++) { acc += luma[row + x]; cnt++; }
+      for (let x = 0; x < w; x++) {
+        tmp[row + x] = acc / cnt;
+        const addX = x + r + 1;
+        const remX = x - r;
+        if (addX < w) { acc += luma[row + addX]; cnt++; }
+        if (remX >= 0) { acc -= luma[row + remX]; cnt--; }
+      }
+    }
+
+    // Vertical sliding sum
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      let cnt = 0;
+      for (let y = 0; y <= Math.min(h - 1, r); y++) { acc += tmp[y * w + x]; cnt++; }
+      for (let y = 0; y < h; y++) {
+        bg[y * w + x] = acc / cnt;
+        const addY = y + r + 1;
+        const remY = y - r;
+        if (addY < h) { acc += tmp[addY * w + x]; cnt++; }
+        if (remY >= 0) { acc -= tmp[remY * w + x]; cnt--; }
+      }
+    }
+
+    // Normalize channels by local illumination so flash hotspot digits turn crisp dark & shadows lift
+    const grays = new Uint8Array(len);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      const scale = 220.0 / Math.max(36.0, bg[p]);
+      const rr = Math.min(255, Math.max(0, d[i] * scale));
+      const gg = Math.min(255, Math.max(0, d[i + 1] * scale));
+      const bb = Math.min(255, Math.max(0, d[i + 2] * scale));
+      d[i] = rr;
+      d[i + 1] = gg;
+      d[i + 2] = bb;
+      grays[p] = Math.round(0.299 * rr + 0.587 * gg + 0.114 * bb);
+    }
+
+    // Mild percentile contrast stretch (p03..p97)
+    const { pLow, pHigh } = computePercentiles(grays, w, h, 0.03, 0.97);
+    const span = Math.max(20, pHigh - pLow);
+    const inv = 255 / span;
+    for (let i = 0; i < d.length; i += 4) {
+      let rr = (d[i] - pLow) * inv;
+      let gg = (d[i + 1] - pLow) * inv;
+      let bb = (d[i + 2] - pLow) * inv;
+      d[i] = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
+      d[i + 1] = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
+      d[i + 2] = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return canvas;
   }
 
   function detectLeftBlueStrip(canvas) {
@@ -936,6 +1092,7 @@
 
   function applyLightingMode(canvas, mode) {
     if (!mode || mode === 'raw') return canvas;
+    if (mode === 'retinex-glare') return applyRetinexGlareMode(canvas);
     const w = canvas.width;
     const h = canvas.height;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -1243,6 +1400,7 @@
     countryLabelFor,
     formatForeignPlate,
     detectLeftBlueStrip,
+    analyzeSceneLighting,
     decodePlateUniversalFromProbs,
     estimatePlateTiltAngle,
     loadImageSource,
@@ -1537,7 +1695,39 @@
       }
 
       const merged = applyNMS(allBoxes, 0.42).slice(0, 8);
-      return { boxes: merged, tileCount };
+      const lighting = analyzeSceneLighting(sourceCanvas);
+      let nightRecoveryUsed = false;
+
+      // Night/glare detector recovery: ONLY runs when normal pass got 0 plates or very weak score
+      const bestScore = merged.length > 0 ? merged[0].score : 0;
+      if ((merged.length === 0 || bestScore < 0.35) && lighting.isNightOrHighContrast) {
+        if (typeof onProgress === 'function') onProgress('Gece/parlama kurtarma taraması...');
+        const nightCanvas = buildNightRecoveryCanvas(sourceCanvas);
+        const nb = await this.detectPlatesOnnx(nightCanvas, 0.16);
+        tileCount++;
+        if (nb.length > 0) {
+          nightRecoveryUsed = true;
+          const sx = w / nightCanvas.width;
+          const sy = h / nightCanvas.height;
+          for (let j = 0; j < nb.length; j++) {
+            const b = nb[j];
+            allBoxes.push({
+              x: b.x * sx,
+              y: b.y * sy,
+              width: b.width * sx,
+              height: b.height * sy,
+              score: b.score * 0.96
+            });
+          }
+        }
+      }
+
+      const finalBoxes = nightRecoveryUsed ? applyNMS(allBoxes, 0.42).slice(0, 8) : merged;
+      return {
+        boxes: finalBoxes,
+        tileCount,
+        lighting: { ...lighting, nightRecoveryUsed }
+      };
     },
 
     async readSingleCropOnnx(sourceCanvas, box, cropOpts, decodeOpts) {
@@ -1559,12 +1749,18 @@
         angleDeg: cropOpts.angleDeg || 0,
         mode: 'raw'
       }, this.ocrCanvas);
-      // Single getImageData readback for raw mode (computes blue strip + feeds OCR buffer)
+      // Single getImageData readback for raw mode (computes blue strip + glare ratio + feeds OCR buffer)
       const ocrCtx = c.getContext('2d', { willReadFrequently: true });
       const rawRgba = ocrCtx.getImageData(0, 0, OCR_W, OCR_H).data;
       const blueInfo = (decodeOpts && typeof decodeOpts.hasBlueStrip === 'boolean')
         ? { hasBlueStrip: decodeOpts.hasBlueStrip }
         : detectLeftBlueStripFromRgba(rawRgba, OCR_W, OCR_H);
+      let blownPx = 0;
+      for (let i = 0; i < rawRgba.length; i += 16) {
+        const l = 0.299 * rawRgba[i] + 0.587 * rawRgba[i + 1] + 0.114 * rawRgba[i + 2];
+        if (l > 235) blownPx++;
+      }
+      const cropBlownRatio = blownPx / Math.max(1, rawRgba.length / 16);
       let rgba = rawRgba;
       if (mode !== 'raw') {
         applyLightingMode(c, mode);
@@ -1626,6 +1822,7 @@
       return {
         ...decoded,
         angleDeg: cropOpts.angleDeg || 0,
+        cropBlownRatio,
         variantUsed: `${mode} pad=${(cropOpts.padX || 0).toFixed(2)} ang=${cropOpts.angleDeg || 0}°`,
         _cropOpts: cropOpts
       };
@@ -1708,6 +1905,7 @@
         if (baseAngle !== 0) {
           phase2.push({ padX: 0.12, padY: 0.09, angleDeg: 0, mode: 'raw' });
         }
+        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'retinex-glare' });
         phase2.push({ padX: 0.23, padY: 0.12, angleDeg: baseAngle, mode: 'raw' });
         phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'anti-glare' });
         phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'shadow-lift' });
@@ -1872,6 +2070,7 @@
           detSize: this.detSize,
           candidates: unique,
           allDetections: boxes,
+          lighting: detRes.lighting || null,
           timing: { detMs, ocrMs, totalMs, tileCount: detRes.tileCount }
         };
       }
