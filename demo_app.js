@@ -237,7 +237,15 @@
       const b = r.box;
       ctx.strokeStyle = r.isForeign ? '#3b82f6' : '#10b981';
       ctx.lineWidth = lineScale + 1;
-      ctx.strokeRect(b.x, b.y, b.width, b.height);
+      if (Array.isArray(r.quad) && r.quad.length === 4) {
+        ctx.beginPath();
+        ctx.moveTo(r.quad[0].x, r.quad[0].y);
+        for (let qi = 1; qi < 4; qi++) ctx.lineTo(r.quad[qi].x, r.quad[qi].y);
+        ctx.closePath();
+        ctx.stroke();
+      } else {
+        ctx.strokeRect(b.x, b.y, b.width, b.height);
+      }
 
       const label = `#${idx + 1} ${r.plate}`;
       ctx.font = `800 ${fontSize}px Inter, Arial, sans-serif`;
@@ -296,7 +304,8 @@
             <div class="badge-row">
               <span class="badge ${countryClass}">${flag} ${esc(r.countryLabel || r.region || 'Bilinmeyen')}${regPct}</span>
               ${!r.isForeign && r.hasBlueStrip ? `<span class="badge badge-metric">TR Şeridi</span>` : ''}
-              ${(r.variantUsed && /(retinex-glare|anti-glare|shadow-lift)/.test(r.variantUsed)) || r.nightRecovered ? `<span class="badge badge-metric">🌙 Gece/Parlama</span>` : ''}
+              ${(r.variantUsed && /(retinex-glare|anti-glare|shadow-lift|wb-sharp)/.test(r.variantUsed)) || r.nightRecovered ? `<span class="badge badge-metric">🌙 Gece/Parlama</span>` : ''}
+              ${r.rotatedFrameDeg ? `<span class="badge badge-metric">Çapraz Kurtarma</span>` : ''}
               <span class="badge badge-metric">OCR %${ocrPct}</span>
               <span class="badge badge-metric">Det %${detPct}</span>
               <span class="badge badge-metric">${esc(tiltTxt)}</span>
@@ -639,6 +648,11 @@
       drawPlateGraphic(ctx, 260, 310, 680, 150, 'PB 4567 KH', 'BG', '#1e3a8a', 4, '#5a616d');
       ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
       ctx.fillRect(0, 0, c.width, c.height);
+    } else if (key === 'night_steep') {
+      name = '40° Çapraz Gece • 34 DYC 499';
+      ctx.fillStyle = '#090c14';
+      ctx.fillRect(0, 0, c.width, c.height);
+      drawPlateGraphic(ctx, 270, 300, 660, 145, '34 DYC 499', 'TR', '#1d4ed8', 40, '#e8dcc0');
     }
 
     const thumb = E.downscaleToCanvas(c, 180).toDataURL('image/jpeg', 0.72);

@@ -1090,9 +1090,85 @@
     return { pLow, pHigh };
   }
 
+  function applyWhiteBalanceSharpMode(canvas) {
+    const w = canvas.width;
+    const h = canvas.height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    const len = w * h;
+
+    // Gray-world / 92nd-percentile white balance neutralizes yellow sodium streetlamp cast
+    const hr = new Uint32Array(256);
+    const hg = new Uint32Array(256);
+    const hb = new Uint32Array(256);
+    for (let i = 0; i < d.length; i += 4) {
+      hr[d[i]]++;
+      hg[d[i + 1]]++;
+      hb[d[i + 2]]++;
+    }
+    const pct92 = (hist) => {
+      const target = len * 0.92;
+      let cum = 0;
+      for (let v = 0; v < 256; v++) {
+        cum += hist[v];
+        if (cum >= target) return v;
+      }
+      return 255;
+    };
+    const sR = 235 / Math.max(90, pct92(hr));
+    const sG = 235 / Math.max(90, pct92(hg));
+    const sB = 235 / Math.max(90, pct92(hb));
+
+    const grays = new Uint8Array(len);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      const rr = Math.min(255, Math.max(0, d[i] * sR));
+      const gg = Math.min(255, Math.max(0, d[i + 1] * sG));
+      const bb = Math.min(255, Math.max(0, d[i + 2] * sB));
+      d[i] = rr;
+      d[i + 1] = gg;
+      d[i + 2] = bb;
+      grays[p] = Math.round(0.299 * rr + 0.587 * gg + 0.114 * bb);
+    }
+
+    const { pLow, pHigh } = computePercentiles(grays, w, h, 0.03, 0.95);
+    const inv = 255 / Math.max(20, pHigh - pLow);
+    for (let i = 0; i < d.length; i += 4) {
+      let rr = (d[i] - pLow) * inv;
+      let gg = (d[i + 1] - pLow) * inv;
+      let bb = (d[i + 2] - pLow) * inv;
+      d[i] = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
+      d[i + 1] = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
+      d[i + 2] = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
+    }
+
+    // Crisp unsharp deblur for mild motion blur in night photos
+    const copy = new Uint8ClampedArray(d);
+    const stride = w * 4;
+    const sharpAmt = 0.72;
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const idx = (y * w + x) * 4;
+        for (let c = 0; c < 3; c++) {
+          const ctr = copy[idx + c];
+          const blur = (
+            copy[idx - stride + c] + copy[idx + stride + c] +
+            copy[idx - 4 + c] + copy[idx + 4 + c] + ctr * 4
+          ) * 0.125;
+          const v = ctr + (ctr - blur) * sharpAmt;
+          d[idx + c] = v < 0 ? 0 : (v > 255 ? 255 : v);
+        }
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return canvas;
+  }
+
   function applyLightingMode(canvas, mode) {
     if (!mode || mode === 'raw') return canvas;
     if (mode === 'retinex-glare') return applyRetinexGlareMode(canvas);
+    if (mode === 'wb-sharp') return applyWhiteBalanceSharpMode(canvas);
     const w = canvas.width;
     const h = canvas.height;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -1148,22 +1224,29 @@
     return canvas;
   }
 
-  function estimatePlateTiltAngle(sourceCanvas, box) {
-    if (!box || box.width < 20 || box.height < 10) return { angleDeg: 0, strength: 0 };
+  function estimatePlateGeometry(sourceCanvas, box) {
+    if (!box || box.width < 20 || box.height < 10) {
+      return { angleDeg: 0, strength: 0, rotL: box ? box.width : 0, rotH: box ? box.height : 0, cxOffset: 0, cyOffset: 0 };
+    }
     // Geometric tilt skip: very wide horizontal boxes cannot be tilted >5°
-    if (box.width / Math.max(1, box.height) >= 3.3) return { angleDeg: 0, strength: 0 };
+    if (box.width / Math.max(1, box.height) >= 3.3) {
+      return { angleDeg: 0, strength: 0, rotL: box.width, rotH: box.height, cxOffset: 0, cyOffset: 0 };
+    }
     const srcW = sourceCanvas.width;
     const srcH = sourceCanvas.height;
-    const padX = box.width * 0.18;
-    const padY = box.height * 0.35;
+    const padX = box.width * 0.125;
+    const padY = box.height * 0.125;
     const sx = Math.max(0, Math.floor(box.x - padX));
     const sy = Math.max(0, Math.floor(box.y - padY));
     const sw = Math.min(srcW - sx, Math.ceil(box.width + padX * 2));
     const sh = Math.min(srcH - sy, Math.ceil(box.height + padY * 2));
-    if (sw < 16 || sh < 12) return { angleDeg: 0, strength: 0 };
+    if (sw < 16 || sh < 12) {
+      return { angleDeg: 0, strength: 0, rotL: box.width, rotH: box.height, cxOffset: 0, cyOffset: 0 };
+    }
 
     const aw = 120;
     const ah = Math.max(30, Math.round((sh / sw) * aw));
+    const invScale = sw / aw;
     const c = document.createElement('canvas');
     c.width = aw;
     c.height = ah;
@@ -1171,12 +1254,15 @@
     ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, aw, ah);
     const d = ctx.getImageData(0, 0, aw, ah).data;
     const g = new Float32Array(aw * ah);
+    const hist = new Uint32Array(256);
     for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-      g[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      g[p] = l;
+      hist[Math.min(255, Math.max(0, Math.round(l)))]++;
     }
 
-    // 71 bins for angles -35..+35 degrees
-    const bins = new Float32Array(71);
+    // 1) Expanded ±55° Sobel edge orientation histogram (111 bins)
+    const bins = new Float32Array(111);
     let totalWeight = 0;
     const radToDeg = 180 / Math.PI;
     for (let y = 1; y < ah - 1; y++) {
@@ -1187,37 +1273,133 @@
         const agx = Math.abs(gx);
         const agy = Math.abs(gy);
         const mag = agx + agy;
-        // Focus on strong near-horizontal edges (plate top/bottom borders)
-        if (mag < 85 || agy < agx * 1.35) continue;
+        // Relaxed filter passes borders tilted up to ~61°
+        if (mag < 80 || agy < agx * 0.55) continue;
         let angle = Math.atan2(-gx, gy) * radToDeg;
         if (angle > 90) angle -= 180;
         if (angle < -90) angle += 180;
-        if (angle < -35 || angle > 35) continue;
-        const bin = Math.round(angle + 35);
-        if (bin >= 0 && bin <= 70) {
+        if (angle < -55 || angle > 55) continue;
+        const bin = Math.round(angle + 55);
+        if (bin >= 0 && bin <= 110) {
           bins[bin] += mag;
           totalWeight += mag;
         }
       }
     }
-    if (totalWeight <= 0) return { angleDeg: 0, strength: 0 };
+    let sobelAngle = 0;
+    let sobelStrength = 0;
+    if (totalWeight > 0) {
+      let bestBin = 55;
+      let bestVal = -1;
+      for (let i = 1; i < 110; i++) {
+        const val = bins[i - 1] * 0.25 + bins[i] * 0.5 + bins[i + 1] * 0.25;
+        if (val > bestVal) {
+          bestVal = val;
+          bestBin = i;
+        }
+      }
+      sobelStrength = bestVal / totalWeight;
+      sobelAngle = bestBin - 55;
+    }
 
-    // Smooth with 3-bin kernel
-    let bestBin = 35;
-    let bestVal = -1;
-    for (let i = 1; i < 70; i++) {
-      const val = bins[i - 1] * 0.25 + bins[i] * 0.5 + bins[i + 1] * 0.25;
-      if (val > bestVal) {
-        bestVal = val;
-        bestBin = i;
+    // 2) Bright-Pixel PCA inside inner YOLO box (recovers exact steep diagonal angle & true plate W/H)
+    const target70 = aw * ah * 0.70;
+    let cum = 0;
+    let thr70 = 150;
+    for (let v = 0; v < 256; v++) {
+      cum += hist[v];
+      if (cum >= target70) { thr70 = v; break; }
+    }
+    const ix0 = Math.max(1, Math.floor((box.x - sx) / invScale));
+    const iy0 = Math.max(1, Math.floor((box.y - sy) / invScale));
+    const ix1 = Math.min(aw - 1, Math.ceil((box.x + box.width - sx) / invScale));
+    const iy1 = Math.min(ah - 1, Math.ceil((box.y + box.height - sy) / invScale));
+    let sumX = 0, sumY = 0, sumW = 0;
+    for (let y = iy0; y < iy1; y++) {
+      const row = y * aw;
+      for (let x = ix0; x < ix1; x++) {
+        const l = g[row + x];
+        if (l >= thr70) {
+          sumX += x;
+          sumY += y;
+          sumW += 1;
+        }
       }
     }
-    const strength = bestVal / totalWeight;
-    const rawAngle = bestBin - 35;
-    if (strength < 0.075 || Math.abs(rawAngle) < 3) {
-      return { angleDeg: 0, strength };
+
+    let angleDeg = 0;
+    let rotL = box.width;
+    let rotH = box.height;
+    let elongation = 0;
+    if (sumW >= 24) {
+      const mx = sumX / sumW;
+      const my = sumY / sumW;
+      let mu20 = 0, mu02 = 0, mu11 = 0;
+      for (let y = iy0; y < iy1; y++) {
+        const row = y * aw;
+        for (let x = ix0; x < ix1; x++) {
+          if (g[row + x] >= thr70) {
+            const dx = x - mx;
+            const dy = y - my;
+            mu20 += dx * dx;
+            mu02 += dy * dy;
+            mu11 += dx * dy;
+          }
+        }
+      }
+      mu20 /= sumW;
+      mu02 /= sumW;
+      mu11 /= sumW;
+
+      let pcaAngle = 0.5 * Math.atan2(2 * mu11, mu20 - mu02) * radToDeg;
+      if (pcaAngle > 90) pcaAngle -= 180;
+      if (pcaAngle < -90) pcaAngle += 180;
+
+      const t = 0.5 * (mu20 + mu02);
+      const dd = Math.hypot(0.5 * (mu20 - mu02), mu11);
+      const lam1 = Math.max(1, t + dd);
+      const lam2 = Math.max(1, t - dd);
+      elongation = Math.sqrt(lam1 / lam2);
+
+      const diag = Math.hypot(box.width, box.height);
+      if (elongation >= 2.0 && Math.abs(pcaAngle) <= 55) {
+        rotL = Math.max(0.72 * diag, Math.min(1.05 * diag, 3.55 * Math.sqrt(lam1) * invScale));
+        rotH = Math.max(0.20 * rotL, Math.min(box.height, Math.min(0.30 * rotL, 3.30 * Math.sqrt(lam2) * invScale)));
+        if (Math.abs(pcaAngle) >= 8) {
+          if (sobelStrength >= 0.065 && Math.abs(sobelAngle - pcaAngle) <= 10) {
+            angleDeg = Math.round((pcaAngle + sobelAngle) * 0.5);
+          } else {
+            angleDeg = Math.round(pcaAngle);
+          }
+        }
+      }
     }
-    return { angleDeg: rawAngle, strength };
+
+    if (angleDeg === 0 && sobelStrength >= 0.065 && Math.abs(sobelAngle) >= 4) {
+      angleDeg = Math.round(sobelAngle);
+      const diag = Math.hypot(box.width, box.height);
+      rotL = Math.max(box.width, 0.88 * diag);
+      rotH = Math.min(box.height, 0.25 * rotL);
+    }
+
+    if (Math.abs(angleDeg) >= 12) {
+      const diag = Math.hypot(box.width, box.height);
+      rotL = Math.max(0.82 * diag, Math.min(1.08 * diag, rotL));
+      rotH = Math.max(0.20 * rotL, Math.min(0.34 * rotL, rotH));
+    }
+
+    return {
+      angleDeg,
+      strength: Math.max(sobelStrength, elongation >= 2.0 ? 0.25 : 0),
+      rotL,
+      rotH,
+      cxOffset: 0,
+      cyOffset: 0
+    };
+  }
+
+  function estimatePlateTiltAngle(sourceCanvas, box) {
+    return estimatePlateGeometry(sourceCanvas, box);
   }
 
   function renderPlateCropCanvas(sourceCanvas, box, opts, reuseCanvas) {
@@ -1247,9 +1429,6 @@
     const padRight = typeof o.padRight === 'number' ? o.padRight : (typeof o.padX === 'number' ? o.padX : 0.06);
     const padY = typeof o.padY === 'number' ? o.padY : 0.08;
 
-    const cropW = box.width * (1 + padLeft + padRight);
-    const cropH = box.height * (1 + padY * 2);
-
     if (Math.abs(angleDeg) < 0.5) {
       const sx = Math.max(0, box.x - box.width * padLeft);
       const sy = Math.max(0, box.y - box.height * padY);
@@ -1259,7 +1438,16 @@
       const sh = Math.max(8, ey - sy);
       tctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
     } else {
-      const cx = box.x + box.width * 0.5 + box.width * (padRight - padLeft) * 0.5;
+      // Use true rotated plate extents (NOT square AABB!) so diagonal plates fill 128x64 cleanly
+      const diag = Math.hypot(box.width, box.height);
+      const radA = Math.abs(angleDeg) * Math.PI / 180;
+      const baseL = (typeof o.rotL === 'number' && o.rotL > 10) ? o.rotL : Math.max(box.width, 0.88 * diag);
+      const baseH = (typeof o.rotH === 'number' && o.rotH > 6)
+        ? o.rotH
+        : Math.min(box.height, Math.max(0.24 * baseL, box.height * Math.cos(radA) * 0.72));
+      const cropW = baseL * (1 + padLeft + padRight);
+      const cropH = baseH * (1 + padY * 2);
+      const cx = box.x + box.width * 0.5 + baseL * (padRight - padLeft) * 0.5;
       const cy = box.y + box.height * 0.5;
       const rad = (-angleDeg * Math.PI) / 180;
       tctx.save();
@@ -1401,6 +1589,7 @@
     formatForeignPlate,
     detectLeftBlueStrip,
     analyzeSceneLighting,
+    estimatePlateGeometry,
     decodePlateUniversalFromProbs,
     estimatePlateTiltAngle,
     loadImageSource,
@@ -1747,6 +1936,8 @@
         padLeft: cropOpts.padLeft,
         padRight: cropOpts.padRight,
         angleDeg: cropOpts.angleDeg || 0,
+        rotL: cropOpts.rotL,
+        rotH: cropOpts.rotH,
         mode: 'raw'
       }, this.ocrCanvas);
       // Single getImageData readback for raw mode (computes blue strip + glare ratio + feeds OCR buffer)
@@ -1832,9 +2023,11 @@
       const opts = options || {};
       const deepTta = opts.deepTta !== false;
 
-      const tilt = box ? estimatePlateTiltAngle(sourceCanvas, box) : { angleDeg: 0, strength: 0 };
-      const estAngle = tilt.angleDeg || 0;
+      const geom = box ? estimatePlateGeometry(sourceCanvas, box) : { angleDeg: 0, strength: 0, rotL: 0, rotH: 0 };
+      const estAngle = geom.angleDeg || 0;
       const baseAngle = Math.abs(estAngle) >= 6 ? estAngle : 0;
+      const rotL = geom.rotL || undefined;
+      const rotH = geom.rotH || undefined;
 
       const allReads = [];
       const evalList = async (list, earlyStop) => {
@@ -1850,11 +2043,13 @@
       let fastExited = false;
 
       if (box) {
-        // Pass 1: medium-wide crop (captures full plate + lets us verify empty left/right margins)
+        const isSteep = Math.abs(baseAngle) >= 12;
+        const p1PadY = isSteep ? 0.06 : 0.09;
+        // Pass 1: medium-wide crop (deskewed using true rotated dims if tilted!)
         const r1 = await this.readSingleCropOnnx(
           sourceCanvas,
           box,
-          { padX: 0.13, padY: 0.09, angleDeg: baseAngle, mode: 'raw' },
+          { padX: 0.13, padY: p1PadY, angleDeg: baseAngle, rotL, rotH, mode: 'raw' },
           {}
         );
         if (r1) allReads.push(r1);
@@ -1862,6 +2057,7 @@
 
         // Edge-safe 1-pass fast exit: NEVER exits if edgeClear is false, edits > 0, or short plate
         const onePassSafe = Boolean(
+          !isSteep &&
           r1 &&
           r1.ocrConf >= 0.92 &&
           r1.minSlotP >= 0.80 &&
@@ -1875,9 +2071,13 @@
         if (onePassSafe) {
           fastExited = true;
         } else {
-          const pass2List = [{ padX: 0.06, padY: 0.06, angleDeg: baseAngle, mode: 'raw' }];
+          const pass2List = [{ padX: 0.06, padY: isSteep ? 0.04 : 0.06, angleDeg: baseAngle, rotL, rotH, mode: 'raw' }];
+          if (isSteep && rotL) {
+            pass2List.push({ padX: 0.10, padY: 0.05, angleDeg: baseAngle, rotL, rotH: rotL * 0.22, mode: 'wb-sharp' });
+            pass2List.push({ padX: 0.10, padY: 0.06, angleDeg: baseAngle, rotL, rotH: rotL * 0.34, mode: 'wb-sharp' });
+          }
           if (!r1 || !r1.edgeClear) {
-            pass2List.push({ padX: 0.20, padY: 0.11, angleDeg: baseAngle, mode: 'raw' });
+            pass2List.push({ padX: 0.20, padY: 0.11, angleDeg: baseAngle, rotL, rotH, mode: 'raw' });
           }
           await evalList(pass2List, null);
           curBest = getCurrentBest();
@@ -1905,10 +2105,11 @@
         if (baseAngle !== 0) {
           phase2.push({ padX: 0.12, padY: 0.09, angleDeg: 0, mode: 'raw' });
         }
-        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'retinex-glare' });
-        phase2.push({ padX: 0.23, padY: 0.12, angleDeg: baseAngle, mode: 'raw' });
-        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'anti-glare' });
-        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'shadow-lift' });
+        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'wb-sharp' });
+        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'retinex-glare' });
+        phase2.push({ padX: 0.23, padY: 0.12, angleDeg: baseAngle, rotL, rotH, mode: 'raw' });
+        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'anti-glare' });
+        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, rotL, rotH, mode: 'shadow-lift' });
         await evalList(phase2, () => {
           const b = getCurrentBest();
           return Boolean(b && b.count >= 2 && b.ocrConf >= 0.88 && b.minSlotP >= 0.72);
@@ -1916,22 +2117,30 @@
         curBest = getCurrentBest();
       }
 
-      // Phase 3: angle sweep only when still low confidence or unreadable
-      if (deepTta && box && (!curBest || curBest.ocrConf < 0.76 || curBest.minSlotP < 0.62)) {
-        const sweep1 = [-14, 14].filter(a => Math.abs(a - baseAngle) >= 5);
-        await evalList(sweep1.map(a => ({ padX: 0.16, padY: 0.12, angleDeg: a, mode: 'contrast' })), () => {
+      // Phase 3: angle sweep (including steep ±38° / ±46° for nearly-square diagonal boxes)
+      if (deepTta && box && (!curBest || curBest.ocrConf < 0.78 || curBest.minSlotP < 0.62)) {
+        const boxAspect = box.width / Math.max(1, box.height);
+        const sweepAngles = boxAspect < 2.2 ? [-16, 16, -38, 38] : [-14, 14];
+        const sweep1 = sweepAngles.filter(a => Math.abs(a - baseAngle) >= 5);
+        await evalList(sweep1.map(a => ({ padX: 0.14, padY: 0.11, angleDeg: a, mode: 'wb-sharp' })), () => {
           const b = getCurrentBest();
-          return Boolean(b && b.ocrConf >= 0.84 && b.minSlotP >= 0.68);
+          return Boolean(b && b.ocrConf >= 0.82 && b.minSlotP >= 0.65);
         });
         curBest = getCurrentBest();
-        if (!curBest) {
-          const sweep2 = [-24, 24].filter(a => Math.abs(a - baseAngle) >= 5);
-          await evalList(sweep2.map(a => ({ padX: 0.16, padY: 0.12, angleDeg: a, mode: 'contrast' })), null);
+        if (!curBest && boxAspect < 2.2) {
+          const sweep2 = [-26, 26, -46, 46].filter(a => Math.abs(a - baseAngle) >= 5);
+          await evalList(sweep2.map(a => ({ padX: 0.14, padY: 0.11, angleDeg: a, mode: 'contrast' })), () => {
+            const b = getCurrentBest();
+            return Boolean(b && b.ocrConf >= 0.80);
+          });
           curBest = getCurrentBest();
         }
       }
 
-      if (!curBest) return null;
+      // Hallucination guard against illegible glare/smear blobs
+      if (!curBest || curBest.ocrConf < 0.52 || (curBest.minSlotP < 0.30 && curBest.edits >= 2)) {
+        return null;
+      }
 
       // Render crisp 256x128 preview thumbnail of winning deskewed crop
       let cropDataUrl = '';
@@ -1942,6 +2151,8 @@
           padX: curBest._cropOpts.padX,
           padY: curBest._cropOpts.padY,
           angleDeg: curBest._cropOpts.angleDeg || 0,
+          rotL: curBest._cropOpts.rotL,
+          rotH: curBest._cropOpts.rotH,
           mode: curBest._cropOpts.mode || 'raw'
         });
         cropDataUrl = previewCanvas.toDataURL('image/jpeg', 0.90);
@@ -2041,12 +2252,96 @@
           }
         }
 
-        // If detector found nothing (tightly cropped plate photo), try full image directly in CCT-s-v2
-        if (candidates.length === 0) {
+        // If detector found nothing or low-conf read, try ±38° rotated-frame recovery (steep diagonal accident photos)
+        let bestSoFar = candidates.reduce((m, c) => Math.max(m, c.ocrConf || 0), 0);
+        let rotatedRecoveryUsed = false;
+        if (candidates.length === 0 || bestSoFar < 0.65) {
+          const work = downscaleToCanvas(sourceCanvas, 1024);
+          const sBack = sourceCanvas.width / work.width;
+          const ww = work.width;
+          const wh = work.height;
+          const diag = Math.ceil(Math.hypot(ww, wh));
+          const rotAngles = [-38, 38];
+
+          for (let ri = 0; ri < rotAngles.length; ri++) {
+            const rotDeg = rotAngles[ri];
+            if (typeof onProgress === 'function') {
+              onProgress(`Çapraz açı kurtarma taraması (${rotDeg > 0 ? '+' : ''}${rotDeg}°)...`, null);
+            }
+            const rotCanvas = document.createElement('canvas');
+            rotCanvas.width = diag;
+            rotCanvas.height = diag;
+            const rctx = rotCanvas.getContext('2d');
+            rctx.fillStyle = '#000';
+            rctx.fillRect(0, 0, diag, diag);
+            rctx.translate(diag * 0.5, diag * 0.5);
+            rctx.rotate((rotDeg * Math.PI) / 180);
+            rctx.drawImage(work, -ww * 0.5, -wh * 0.5);
+
+            let rBoxes = await this.detectPlatesOnnx(rotCanvas, 0.17);
+            if (rBoxes.length === 0 && detRes.lighting && detRes.lighting.isNightOrHighContrast) {
+              const rNight = buildNightRecoveryCanvas(rotCanvas);
+              const rnBoxes = await this.detectPlatesOnnx(rNight, 0.14);
+              const rsx = diag / rNight.width;
+              const rsy = diag / rNight.height;
+              rBoxes = rnBoxes.map(b => ({
+                x: b.x * rsx,
+                y: b.y * rsy,
+                width: b.width * rsx,
+                height: b.height * rsy,
+                score: b.score * 0.96
+              }));
+            }
+
+            const invRad = (-rotDeg * Math.PI) / 180;
+            const cosI = Math.cos(invRad);
+            const sinI = Math.sin(invRad);
+            const mapPointBack = (px, py) => {
+              const dx = px - diag * 0.5;
+              const dy = py - diag * 0.5;
+              const ox = (dx * cosI - dy * sinI + ww * 0.5) * sBack;
+              const oy = (dx * sinI + dy * cosI + wh * 0.5) * sBack;
+              return { x: ox, y: oy };
+            };
+
+            let gotGood = false;
+            for (let bi = 0; bi < Math.min(3, rBoxes.length); bi++) {
+              const rb = rBoxes[bi];
+              const read = await this.readBoxMultiVariantOnnx(rotCanvas, rb, opts);
+              if (!read) continue;
+              const quad = [
+                mapPointBack(rb.x, rb.y),
+                mapPointBack(rb.x + rb.width, rb.y),
+                mapPointBack(rb.x + rb.width, rb.y + rb.height),
+                mapPointBack(rb.x, rb.y + rb.height)
+              ];
+              const minX = Math.max(0, Math.min(...quad.map(p => p.x)));
+              const minY = Math.max(0, Math.min(...quad.map(p => p.y)));
+              const maxX = Math.min(sourceCanvas.width, Math.max(...quad.map(p => p.x)));
+              const maxY = Math.min(sourceCanvas.height, Math.max(...quad.map(p => p.y)));
+              const mappedBox = { x: minX, y: minY, width: Math.max(8, maxX - minX), height: Math.max(8, maxY - minY), score: rb.score };
+              rotatedRecoveryUsed = true;
+              candidates.push({
+                ...read,
+                box: mappedBox,
+                quad,
+                rotatedFrameDeg: rotDeg,
+                estimatedTiltDeg: -rotDeg,
+                index: candidates.length + 1
+              });
+              boxes.push(mappedBox);
+              if (read.ocrConf >= 0.72) gotGood = true;
+            }
+            if (gotGood) break;
+          }
+        }
+
+        // Only try full-frame direct CCT when photo itself is already plate-shaped (aspect >= 1.8)
+        if (candidates.length === 0 && (sourceCanvas.width / Math.max(1, sourceCanvas.height)) >= 1.8) {
           if (typeof onProgress === 'function') onProgress('Yakın çekim doğrudan okunuyor...', null);
           const fullBox = { x: 0, y: 0, width: sourceCanvas.width, height: sourceCanvas.height, score: 1 };
           const fullRead = await this.readBoxMultiVariantOnnx(sourceCanvas, null, opts);
-          if (fullRead && fullRead.ocrConf >= 0.46) {
+          if (fullRead && fullRead.ocrConf >= 0.62) {
             candidates.push({ ...fullRead, box: fullBox, index: 1 });
           }
         }
@@ -2070,7 +2365,7 @@
           detSize: this.detSize,
           candidates: unique,
           allDetections: boxes,
-          lighting: detRes.lighting || null,
+          lighting: { ...(detRes.lighting || {}), rotatedRecoveryUsed },
           timing: { detMs, ocrMs, totalMs, tileCount: detRes.tileCount }
         };
       }
