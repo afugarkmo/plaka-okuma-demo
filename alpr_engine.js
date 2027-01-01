@@ -1,0 +1,1840 @@
+/* ==========================================================================
+   KMO Universal Local ALPR Engine v4 (alpr_engine.js)
+   - 100% on-device browser inference via onnxruntime-web (WASM SIMD, 1 thread)
+   - Detector: YOLOv9-t 640px end-to-end (same-origin ./models/, HF 384 fallback)
+   - OCR:      CCT-s-v2 global (10 slots x 37 chars + 66 country/region heads)
+   - Fixes:
+       1. High-recall 640px + 5 overlapping tiles ALWAYS active on wide photos
+       2. Pure-JS Sobel tilt estimation + rotated/deskewed cropper (±35°)
+       3. Length-aware TTA (no premature early-exit truncation; substring dominance)
+       4. Lighting recovery passes (raw, contrast, anti-glare, shadow-lift)
+       5. Region-first universal decoder (preserves foreign plates, never clips
+          foreign leading "TR" e.g. Trier Germany, supports 4-10 char plates,
+          handles special TR plates & Unknown unlisted countries)
+       6. HEIC/HEIF decoding via lazy-loaded heic-to
+       7. Manual ROI crop reading & persistent Cache API (kmo-alpr-models-v2)
+   ========================================================================== */
+(function (global) {
+  'use strict';
+
+  const MODEL_CACHE_NAME = 'kmo-alpr-models-v2';
+  const ORT_WASM_PATH = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+  const HEIC_SCRIPT_URL = 'https://cdn.jsdelivr.net/npm/heic-to@1.6.7/dist/iife/heic-to.js';
+
+  const DETECTOR_SOURCES = [
+    {
+      url: './models/yolo-v9-t-640-license-plates-end2end.onnx',
+      label: 'Plaka Bulma Motoru (YOLOv9-t 640, 7.5 MB)',
+      detSize: 640
+    },
+    {
+      url: 'https://huggingface.co/sosa123454321/cekicin-plate-tr-onnx/resolve/main/plate_detector_yolov9t_384.onnx',
+      label: 'Plaka Bulma Yedeği (YOLOv9-t 384, 7.4 MB)',
+      detSize: 384
+    }
+  ];
+
+  const OCR_SOURCES = [
+    {
+      url: './models/cct_s_v2_global.onnx',
+      label: 'Plaka Okuma Motoru (CCT-s-v2 Global, 5.0 MB)'
+    },
+    {
+      url: 'https://huggingface.co/sosa123454321/cekicin-plate-tr-onnx/resolve/main/plate_ocr_cct_s_v2.onnx',
+      label: 'Plaka Okuma Yedeği (CCT-s-v2, 5.0 MB)'
+    }
+  ];
+
+  const OCR_W = 128;
+  const OCR_H = 64;
+  const OCR_SLOTS = 10;
+  const OCR_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_';
+  const OCR_PAD_IDX = 36;
+
+  const PLATE_REGIONS = [
+    'Albania', 'Andorra', 'Argentina', 'Armenia', 'Australia', 'Austria',
+    'Azerbaijan', 'Bahrain', 'Belarus', 'Belgium', 'Bosnia and Herzegovina',
+    'Brazil', 'Bulgaria', 'Cambodia', 'Canada', 'Croatia', 'Cyprus',
+    'Czech Republic', 'Denmark', 'Estonia', 'Finland', 'France', 'Georgia',
+    'Germany', 'Gibraltar', 'Greece', 'Guernsey', 'Hungary', 'Iceland',
+    'Indonesia', 'Ireland', 'Israel', 'Italy', 'Latvia', 'Liechtenstein',
+    'Lithuania', 'Luxembourg', 'Malaysia', 'Malta', 'Mexico', 'Moldova',
+    'Monaco', 'Montenegro', 'Netherlands', 'New Zealand', 'North Macedonia',
+    'Norway', 'Poland', 'Portugal', 'Qatar', 'Romania', 'San Marino', 'Serbia',
+    'Singapore', 'Slovakia', 'Slovenia', 'Spain', 'Sweden', 'Switzerland',
+    'Thailand', 'Turkey', 'United States', 'Ukraine', 'United Kingdom',
+    'Vietnam', 'Unknown'
+  ];
+
+  const REGION_TO_COUNTRY_LABEL = {
+    'Albania': 'Arnavutluk (AL)',
+    'Andorra': 'Andorra (AND)',
+    'Argentina': 'Arjantin (RA)',
+    'Armenia': 'Ermenistan (AM)',
+    'Australia': 'Avustralya (AUS)',
+    'Austria': 'Avusturya (A)',
+    'Azerbaijan': 'Azerbaycan (AZ)',
+    'Bahrain': 'Bahreyn (BRN)',
+    'Belarus': 'Belarus (BY)',
+    'Belgium': 'Belçika (B)',
+    'Bosnia and Herzegovina': 'Bosna Hersek (BIH)',
+    'Brazil': 'Brezilya (BR)',
+    'Bulgaria': 'Bulgaristan (BG)',
+    'Cambodia': 'Kamboçya (KH)',
+    'Canada': 'Kanada (CDN)',
+    'Croatia': 'Hırvatistan (HR)',
+    'Cyprus': 'Kıbrıs (CY)',
+    'Czech Republic': 'Çekya (CZ)',
+    'Denmark': 'Danimarka (DK)',
+    'Estonia': 'Estonya (EST)',
+    'Finland': 'Finlandiya (FIN)',
+    'France': 'Fransa (F)',
+    'Georgia': 'Gürcistan (GE)',
+    'Germany': 'Almanya (D)',
+    'Gibraltar': 'Cebelitarık (GBZ)',
+    'Greece': 'Yunanistan (GR)',
+    'Guernsey': 'Guernsey (GBG)',
+    'Hungary': 'Macaristan (H)',
+    'Iceland': 'İzlanda (IS)',
+    'Indonesia': 'Endonezya (RI)',
+    'Ireland': 'İrlanda (IRL)',
+    'Israel': 'İsrail (IL)',
+    'Italy': 'İtalya (I)',
+    'Latvia': 'Letonya (LV)',
+    'Liechtenstein': 'Lihtenştayn (FL)',
+    'Lithuania': 'Litvanya (LT)',
+    'Luxembourg': 'Lüksemburg (L)',
+    'Malaysia': 'Malezya (MAL)',
+    'Malta': 'Malta (M)',
+    'Mexico': 'Meksika (MEX)',
+    'Moldova': 'Moldova (MD)',
+    'Monaco': 'Monako (MC)',
+    'Montenegro': 'Karadağ (MNE)',
+    'Netherlands': 'Hollanda (NL)',
+    'New Zealand': 'Yeni Zelanda (NZ)',
+    'North Macedonia': 'Makedonya (NMK)',
+    'Norway': 'Norveç (N)',
+    'Poland': 'Polonya (PL)',
+    'Portugal': 'Portekiz (P)',
+    'Qatar': 'Katar (Q)',
+    'Romania': 'Romanya (RO)',
+    'San Marino': 'San Marino (RSM)',
+    'Serbia': 'Sırbistan (SRB)',
+    'Singapore': 'Singapur (SGP)',
+    'Slovakia': 'Slovakya (SK)',
+    'Slovenia': 'Slovenya (SLO)',
+    'Spain': 'İspanya (E)',
+    'Sweden': 'İsveç (S)',
+    'Switzerland': 'İsviçre (CH)',
+    'Thailand': 'Tayland (T)',
+    'Turkey': 'Türkiye (TR)',
+    'United States': 'ABD (USA)',
+    'Ukraine': 'Ukrayna (UA)',
+    'United Kingdom': 'İngiltere (UK)',
+    'Vietnam': 'Vietnam (VN)',
+    'Unknown': 'Bilinmeyen / Yabancı'
+  };
+
+  const DIGIT_INDICES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const TR_LETTER_CHARS = 'ABCDEFGHIJKLMNOPRSTUVYZ'; // Q, W, X excluded in standard TR
+  const TR_LETTER_INDICES = [];
+  for (let i = 0; i < TR_LETTER_CHARS.length; i++) {
+    const idx = OCR_ALPHABET.indexOf(TR_LETTER_CHARS[i]);
+    if (idx >= 0) TR_LETTER_INDICES.push(idx);
+  }
+  const TR_VALID_LETTERS_RE = /^[ABCDEFGHIJKLMNOPRSTUVYZ]{1,3}$/;
+
+  const TO_DIGIT_MAP = {
+    O: '0', Q: '0', D: '0',
+    I: '1', L: '1', J: '1',
+    Z: '2', S: '5', G: '6', T: '7', B: '8'
+  };
+  const TO_LETTER_MAP = {
+    '0': 'O', '1': 'I', '2': 'Z', '5': 'S', '6': 'G', '8': 'B'
+  };
+
+  function countryLabelFor(regionName) {
+    return REGION_TO_COUNTRY_LABEL[regionName] || (regionName || 'Bilinmeyen / Yabancı');
+  }
+
+  function compactPlate(str) {
+    return String(str || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  function normalizeText(rawText) {
+    if (!rawText) return '';
+    return String(rawText)
+      .toUpperCase()
+      .replace(/Ğ/g, 'G')
+      .replace(/Ü/g, 'U')
+      .replace(/Ş/g, 'S')
+      .replace(/İ/g, 'I')
+      .replace(/Ö/g, 'O')
+      .replace(/Ç/g, 'C')
+      .replace(/[-_.,:/\\|\[\]()]+/g, ' ')
+      .replace(/[^A-Z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /* ==========================================================================
+     Validation & Formatting (Turkish + Non-Destructive Foreign)
+     ========================================================================== */
+  function isValidTrCivilPlate(city, letters, num) {
+    if (!/^\d{2}$/.test(city)) return false;
+    const code = parseInt(city, 10);
+    if (code < 1 || code > 81) return false;
+    if (!TR_VALID_LETTERS_RE.test(letters)) return false;
+    if (!/^\d{2,5}$/.test(num)) return false;
+    if (letters.length === 1) return num.length >= 4 && num.length <= 5;
+    if (letters.length === 2) return num.length >= 3 && num.length <= 4;
+    if (letters.length === 3) return num.length >= 2 && num.length <= 4;
+    return false;
+  }
+
+  function isValidTrSpecialPlate(city, letters, num) {
+    if (!/^\d{2}$/.test(city)) return false;
+    const code = parseInt(city, 10);
+    if (code < 1 || code > 81) return false;
+    // Foreign resident / diplomatic / temporary / special TR series
+    if (/^(MA|MZ|MD|ME|MC)$/.test(letters) && /^\d{3,4}$/.test(num)) return true;
+    if (/^(CD|CC|CG|CM)$/.test(letters) && /^\d{3,4}$/.test(num)) return true;
+    if (letters === 'G' && /^\d{4}$/.test(num)) return true;
+    return false;
+  }
+
+  function isValidTrPlate(city, letters, num) {
+    return isValidTrCivilPlate(city, letters, num) || isValidTrSpecialPlate(city, letters, num);
+  }
+
+  // Non-destructive formatter: guaranteed output.replace(/[\s-]/g, '') === raw
+  function formatForeignPlate(rawText, regionName) {
+    const raw = compactPlate(rawText);
+    if (!raw) return '';
+    let out = raw;
+
+    switch (regionName) {
+      case 'Azerbaijan': {
+        const m = raw.match(/^(\d{2})([A-Z]{2})(\d{3})$/);
+        if (m) out = `${m[1]} ${m[2]} ${m[3]}`;
+        break;
+      }
+      case 'Bulgaria': {
+        const m = raw.match(/^([A-Z]{1,2})(\d{4})([A-Z]{1,2})$/);
+        if (m) out = `${m[1]} ${m[2]} ${m[3]}`;
+        break;
+      }
+      case 'Georgia': {
+        const m = raw.match(/^([A-Z]{2})(\d{3})([A-Z]{2})$/);
+        if (m) out = `${m[1]}-${m[2]}-${m[3]}`;
+        break;
+      }
+      case 'Ukraine': {
+        const m = raw.match(/^([A-Z]{2})(\d{4})([A-Z]{2})$/);
+        if (m) out = `${m[1]} ${m[2]} ${m[3]}`;
+        break;
+      }
+      case 'Romania': {
+        const m = raw.match(/^([A-Z]{1,2})(\d{2,3})([A-Z]{3})$/);
+        if (m) out = `${m[1]} ${m[2]} ${m[3]}`;
+        break;
+      }
+      case 'United Kingdom': {
+        const m = raw.match(/^([A-Z]{2}\d{2})([A-Z]{3})$/);
+        if (m) out = `${m[1]} ${m[2]}`;
+        break;
+      }
+      case 'France':
+      case 'Italy': {
+        const m = raw.match(/^([A-Z]{2})(\d{3})([A-Z]{2})$/);
+        if (m) out = regionName === 'France' ? `${m[1]}-${m[2]}-${m[3]}` : `${m[1]} ${m[2]} ${m[3]}`;
+        break;
+      }
+      case 'Spain': {
+        const m = raw.match(/^(\d{4})([A-Z]{3})$/);
+        if (m) out = `${m[1]} ${m[2]}`;
+        break;
+      }
+      case 'Greece': {
+        const m = raw.match(/^([A-Z]{3})(\d{4})$/);
+        if (m) out = `${m[1]}-${m[2]}`;
+        break;
+      }
+      case 'Serbia':
+      case 'Croatia':
+      case 'North Macedonia': {
+        const m = raw.match(/^([A-Z]{2})(\d{3,4})([A-Z]{2})$/);
+        if (m) out = `${m[1]} ${m[2]} ${m[3]}`;
+        break;
+      }
+      case 'Germany': {
+        // Common pattern: city (1-3 letters) + letters (1-2) + digits (1-4) + optional E/H
+        const m = raw.match(/^([A-Z]{1,3})([A-Z]{1,2})(\d{1,4}[EH]?)$/);
+        if (m) {
+          // Prefer keeping 2-letter city code readable when prefix is ambiguous and total fits
+          out = `${m[1]} ${m[2]} ${m[3]}`;
+        }
+        break;
+      }
+      case 'Austria': {
+        const m = raw.match(/^([A-Z]{1,2})(\d{1,5})([A-Z]{1,2})$/);
+        if (m) out = `${m[1]} ${m[2]} ${m[3]}`;
+        break;
+      }
+      case 'Poland': {
+        const m = raw.match(/^([A-Z]{2,3})([A-Z0-9]{4,5})$/);
+        if (m) out = `${m[1]} ${m[2]}`;
+        break;
+      }
+      case 'Netherlands': {
+        const m1 = raw.match(/^(\d{2})([A-Z]{2})(\d{2})$/);
+        const m2 = raw.match(/^([A-Z]{2})(\d{2})([A-Z]{2})$/);
+        const m3 = raw.match(/^([A-Z]{2})(\d{3})([A-Z])$/);
+        const m4 = raw.match(/^([A-Z])(\d{3})([A-Z]{2})$/);
+        const m = m1 || m2 || m3 || m4;
+        if (m) out = `${m[1]}-${m[2]}-${m[3]}`;
+        break;
+      }
+      case 'Belgium': {
+        const m = raw.match(/^(\d)([A-Z]{3})(\d{3})$/);
+        if (m) out = `${m[1]}-${m[2]}-${m[3]}`;
+        break;
+      }
+      default: {
+        // Generic readable split at letter<->digit boundaries only if natural (2-3 groups)
+        const groups = raw.match(/[A-Z]+|\d+/g);
+        if (groups && groups.length >= 2 && groups.length <= 4) {
+          out = groups.join(' ');
+        }
+        break;
+      }
+    }
+
+    // Safety invariant: never drop or alter a single alphanumeric character
+    if (compactPlate(out) !== raw) return raw;
+    return out;
+  }
+
+  function convertGroup(raw, map) {
+    let out = '';
+    let edits = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      const mapped = map[ch];
+      if (mapped) {
+        out += mapped;
+        edits++;
+      } else {
+        out += ch;
+      }
+    }
+    return { text: out, edits };
+  }
+
+  function evaluateTrCandidate(rawCity, rawLetters, rawNum, bonus) {
+    const realLetterCount = (rawLetters.match(/[A-Z]/g) || []).length;
+    if (realLetterCount === 0) return null;
+    if (rawLetters.length >= 2 && realLetterCount < rawLetters.length - 1) return null;
+    const c = convertGroup(rawCity, TO_DIGIT_MAP);
+    const l = convertGroup(rawLetters, TO_LETTER_MAP);
+    const n = convertGroup(rawNum, TO_DIGIT_MAP);
+    if (!isValidTrPlate(c.text, l.text, n.text)) return null;
+    const edits = c.edits + l.edits + n.edits;
+    if (edits > 2) return null;
+    const totalLen = c.text.length + l.text.length + n.text.length;
+    const exact = edits === 0;
+    let score = 100 + (bonus || 0) - edits * 16 + totalLen * 2.0 + (exact ? 16 : 0);
+    return { plate: `${c.text} ${l.text} ${n.text}`, score, edits, exact };
+  }
+
+  function extractTurkishPlateDetailed(rawText) {
+    const base = normalizeText(rawText).replace(/\bTR\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!base) return null;
+    const variants = [base];
+    const stripped = base.replace(/^TR(?=[0-9OQDI]{2})/i, '').trim();
+    if (stripped && stripped !== base) variants.push(stripped);
+
+    let best = null;
+    const consider = (cand) => {
+      if (cand && (!best || cand.score > best.score)) best = cand;
+    };
+
+    for (let v = 0; v < variants.length; v++) {
+      const normalized = variants[v];
+      const tokens = normalized.split(' ').filter(Boolean);
+      for (let i = 0; i <= tokens.length - 3; i++) {
+        const t1 = tokens[i], t2 = tokens[i + 1], t3 = tokens[i + 2];
+        if (t1.length === 2 && t2.length >= 1 && t2.length <= 3 && t3.length >= 2 && t3.length <= 5) {
+          consider(evaluateTrCandidate(t1, t2, t3, tokens.length === 3 ? 42 : 26));
+        }
+      }
+      if (tokens.length === 2) {
+        const p1 = tokens[0], p2 = tokens[1];
+        if (p1.length >= 3 && p1.length <= 5 && p2.length >= 2 && p2.length <= 5) {
+          consider(evaluateTrCandidate(p1.slice(0, 2), p1.slice(2), p2, 12));
+        }
+        if (p1.length === 2 && p2.length >= 3 && p2.length <= 7) {
+          for (let ll = 1; ll <= 3; ll++) {
+            const np = p2.slice(ll);
+            if (np.length >= 2 && np.length <= 5) {
+              consider(evaluateTrCandidate(p1, p2.slice(0, ll), np, 12));
+            }
+          }
+        }
+      }
+      const compact = normalized.replace(/\s+/g, '');
+      for (let start = 0; start <= compact.length - 6; start++) {
+        for (let ll = 1; ll <= 3; ll++) {
+          const le = start + 2 + ll;
+          if (le >= compact.length) break;
+          for (let nl = 5; nl >= 2; nl--) {
+            const ne = le + nl;
+            if (ne > compact.length) continue;
+            const bonus = (start === 0 && ne === compact.length) ? 14 : 0;
+            consider(evaluateTrCandidate(compact.slice(start, start + 2), compact.slice(start + 2, le), compact.slice(le, ne), bonus));
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  function extractForeignPlateFallback(rawText) {
+    const cleaned = normalizeText(rawText);
+    if (!cleaned) return null;
+    const compact = cleaned.replace(/\s+/g, '');
+    if (compact.length < 4 || compact.length > 12) return null;
+    if (!/[A-Z]/.test(compact) && !/\d/.test(compact)) return null;
+    const tokens = cleaned.split(' ').filter(t => t.length >= 1);
+    const out = (tokens.length >= 2 && tokens.length <= 4) ? tokens.join(' ') : compact;
+    return {
+      plate: out,
+      rawText: compact,
+      compact,
+      score: 40,
+      edits: 0,
+      exact: false,
+      isForeign: true,
+      region: 'Unknown',
+      regionProb: 0,
+      countryLabel: countryLabelFor('Unknown')
+    };
+  }
+
+  /* ==========================================================================
+     ONNX Probability Utilities & Universal Region-First Decoder
+     ========================================================================== */
+  function ensureSoftmaxProbs(arr, offset, len) {
+    let sum = 0;
+    let hasNeg = false;
+    let maxVal = -Infinity;
+    for (let i = 0; i < len; i++) {
+      const v = arr[offset + i];
+      if (v < -1e-5) hasNeg = true;
+      if (v > maxVal) maxVal = v;
+      sum += v;
+    }
+    const out = new Float32Array(len);
+    if (!hasNeg && sum > 0.96 && sum < 1.04) {
+      const inv = sum > 0 ? 1.0 / sum : 1.0;
+      for (let i = 0; i < len; i++) out[i] = Math.max(0, arr[offset + i] * inv);
+      return out;
+    }
+    let expSum = 0;
+    for (let i = 0; i < len; i++) {
+      const e = Math.exp(arr[offset + i] - maxVal);
+      out[i] = e;
+      expSum += e;
+    }
+    const inv = expSum > 0 ? 1.0 / expSum : 1.0;
+    for (let i = 0; i < len; i++) out[i] *= inv;
+    return out;
+  }
+
+  function argmax(probs) {
+    let bestIdx = 0;
+    let bestVal = -1;
+    for (let i = 0; i < probs.length; i++) {
+      if (probs[i] > bestVal) {
+        bestVal = probs[i];
+        bestIdx = i;
+      }
+    }
+    return { idx: bestIdx, prob: bestVal };
+  }
+
+  function bestNonPadAt(probs) {
+    let bestIdx = 0;
+    let bestVal = -1;
+    for (let i = 0; i < OCR_PAD_IDX; i++) {
+      if (probs[i] > bestVal) {
+        bestVal = probs[i];
+        bestIdx = i;
+      }
+    }
+    return { idx: bestIdx, ch: OCR_ALPHABET[bestIdx], prob: bestVal };
+  }
+
+  function bestDigitAt(slotProb) {
+    let bestIdx = 0;
+    let bestP = -1;
+    for (let i = 0; i < DIGIT_INDICES.length; i++) {
+      const idx = DIGIT_INDICES[i];
+      if (slotProb[idx] > bestP) {
+        bestP = slotProb[idx];
+        bestIdx = idx;
+      }
+    }
+    return { ch: OCR_ALPHABET[bestIdx], prob: bestP, idx: bestIdx };
+  }
+
+  function bestLetterAt(slotProb) {
+    let bestIdx = 10;
+    let bestP = -1;
+    for (let i = 0; i < TR_LETTER_INDICES.length; i++) {
+      const idx = TR_LETTER_INDICES[i];
+      if (slotProb[idx] > bestP) {
+        bestP = slotProb[idx];
+        bestIdx = idx;
+      }
+    }
+    return { ch: OCR_ALPHABET[bestIdx], prob: bestP, idx: bestIdx };
+  }
+
+  function bestCityPair(p0, p1) {
+    let bestCity = '01';
+    let bestLog = -Infinity;
+    for (let code = 1; code <= 81; code++) {
+      const d0 = Math.floor(code / 10);
+      const d1 = code % 10;
+      const lp = Math.log(Math.max(1e-6, p0[d0])) + Math.log(Math.max(1e-6, p1[d1]));
+      if (lp > bestLog) {
+        bestLog = lp;
+        bestCity = String(code).padStart(2, '0');
+      }
+    }
+    return { text: bestCity, logProb: bestLog };
+  }
+
+  function getTopRegions(regProbs, k) {
+    const items = [];
+    for (let i = 0; i < PLATE_REGIONS.length; i++) {
+      items.push({ region: PLATE_REGIONS[i], prob: regProbs[i] || 0 });
+    }
+    items.sort((a, b) => b.prob - a.prob);
+    return items.slice(0, k || 3);
+  }
+
+  function buildCharConfs(formattedPlate, rawCharConfs) {
+    const out = [];
+    let ci = 0;
+    for (let i = 0; i < formattedPlate.length; i++) {
+      const ch = formattedPlate[i];
+      if (ch === ' ' || ch === '-') {
+        out.push({ ch, prob: 1, sep: true });
+      } else {
+        out.push({ ch, prob: rawCharConfs[ci] != null ? rawCharConfs[ci] : 0, sep: false });
+        ci++;
+      }
+    }
+    return out;
+  }
+
+  function extractActiveSlots(slotProbs, rescueEdges) {
+    const isActive = new Array(slotProbs.length).fill(false);
+    const chosen = new Array(slotProbs.length).fill(null);
+
+    for (let s = 0; s < slotProbs.length; s++) {
+      const am = argmax(slotProbs[s]);
+      if (am.idx !== OCR_PAD_IDX && am.prob >= 0.12) {
+        isActive[s] = true;
+        chosen[s] = { probs: slotProbs[s], topIdx: am.idx, topChar: OCR_ALPHABET[am.idx], topProb: am.prob, rescued: false };
+      }
+    }
+
+    if (rescueEdges) {
+      let first = isActive.indexOf(true);
+      let last = isActive.lastIndexOf(true);
+      if (first > 0) {
+        const left = first - 1;
+        const padP = slotProbs[left][OCR_PAD_IDX];
+        const alt = bestNonPadAt(slotProbs[left]);
+        if (padP < 0.68 && alt.prob >= 0.24) {
+          isActive[left] = true;
+          chosen[left] = { probs: slotProbs[left], topIdx: alt.idx, topChar: alt.ch, topProb: alt.prob, rescued: true };
+        }
+      }
+      if (last >= 0 && last < slotProbs.length - 1) {
+        const right = last + 1;
+        const padP = slotProbs[right][OCR_PAD_IDX];
+        const alt = bestNonPadAt(slotProbs[right]);
+        if (padP < 0.68 && alt.prob >= 0.24) {
+          isActive[right] = true;
+          chosen[right] = { probs: slotProbs[right], topIdx: alt.idx, topChar: alt.ch, topProb: alt.prob, rescued: true };
+        }
+      }
+    }
+
+    const active = [];
+    for (let s = 0; s < slotProbs.length; s++) {
+      if (isActive[s]) active.push(chosen[s]);
+    }
+    return active;
+  }
+
+  function decodeTrFromActiveSlots(activeSlots, allowStripTr, regionName, regionProb, topRegions) {
+    let rawText = '';
+    for (let i = 0; i < activeSlots.length; i++) rawText += activeSlots[i].topChar;
+
+    const startOffsets = [0];
+    if (allowStripTr) {
+      if (activeSlots.length >= 9 && rawText.startsWith('TR')) {
+        startOffsets.push(2);
+      } else if (activeSlots.length >= 8 && rawText.startsWith('R') && !/^\d/.test(rawText)) {
+        startOffsets.push(1);
+      }
+    }
+
+    let bestTr = null;
+    for (let o = 0; o < startOffsets.length; o++) {
+      const off = startOffsets[o];
+      const slice = activeSlots.slice(off);
+      const n = slice.length;
+      if (n < 6 || n > 9) continue;
+
+      for (let letLen = 1; letLen <= 3; letLen++) {
+        const numLen = n - 2 - letLen;
+        if (numLen < 2 || numLen > 5) continue;
+
+        const city = bestCityPair(slice[0].probs, slice[1].probs);
+        let letters = '';
+        let nums = '';
+        let logProb = city.logProb;
+        let edits = 0;
+        const rawConfs = [
+          slice[0].probs[parseInt(city.text[0], 10)],
+          slice[1].probs[parseInt(city.text[1], 10)]
+        ];
+        if (slice[0].topChar !== city.text[0]) edits++;
+        if (slice[1].topChar !== city.text[1]) edits++;
+
+        for (let i = 0; i < letLen; i++) {
+          const sl = slice[2 + i];
+          const bl = bestLetterAt(sl.probs);
+          letters += bl.ch;
+          rawConfs.push(bl.prob);
+          logProb += Math.log(Math.max(1e-6, bl.prob));
+          if (sl.topChar !== bl.ch) edits++;
+        }
+
+        for (let i = 0; i < numLen; i++) {
+          const sl = slice[2 + letLen + i];
+          const bd = bestDigitAt(sl.probs);
+          nums += bd.ch;
+          rawConfs.push(bd.prob);
+          logProb += Math.log(Math.max(1e-6, bd.prob));
+          if (sl.topChar !== bd.ch) edits++;
+        }
+
+        if (!isValidTrPlate(city.text, letters, nums)) continue;
+
+        const avgLogProb = logProb / n;
+        const avgProb = Math.exp(avgLogProb);
+        let minSlotP = 1;
+        for (let k = 0; k < rawConfs.length; k++) {
+          if (rawConfs[k] < minSlotP) minSlotP = rawConfs[k];
+        }
+        const trBonus = (regionName === 'Turkey' ? 0.08 : 0) + (off > 0 ? -0.03 : 0);
+        const score = avgLogProb + trBonus - edits * 0.14;
+
+        if (!bestTr || score > bestTr.score) {
+          const formatted = `${city.text} ${letters} ${nums}`;
+          bestTr = {
+            plate: formatted,
+            rawText: slice.map(x => x.topChar).join(''),
+            compact: `${city.text}${letters}${nums}`,
+            score,
+            ocrConf: avgProb,
+            minSlotP,
+            charConfs: buildCharConfs(formatted, rawConfs),
+            edits,
+            exact: edits === 0,
+            region: regionName === 'Unknown' ? 'Turkey' : (regionName || 'Turkey'),
+            regionProb: regionProb || 0,
+            topRegions: topRegions || [],
+            countryLabel: countryLabelFor(regionName === 'Unknown' ? 'Turkey' : (regionName || 'Turkey')),
+            isForeign: false
+          };
+        }
+      }
+    }
+    return bestTr;
+  }
+
+  function decodeForeignFromActiveSlots(activeSlots, regionName, regionProb, topRegions) {
+    if (activeSlots.length < 4 || activeSlots.length > 10) return null;
+    let rawText = '';
+    let logSum = 0;
+    let minSlotP = 1;
+    const rawConfs = [];
+    for (let i = 0; i < activeSlots.length; i++) {
+      rawText += activeSlots[i].topChar;
+      const p = activeSlots[i].topProb;
+      rawConfs.push(p);
+      logSum += Math.log(Math.max(1e-6, p));
+      if (p < minSlotP) minSlotP = p;
+    }
+    const avgLogProb = logSum / activeSlots.length;
+    const avgProb = Math.exp(avgLogProb);
+    const formatted = formatForeignPlate(rawText, regionName);
+    return {
+      plate: formatted,
+      rawText,
+      compact: rawText,
+      score: avgLogProb + (regionName && regionName !== 'Unknown' ? 0.04 : 0),
+      ocrConf: avgProb,
+      minSlotP,
+      charConfs: buildCharConfs(formatted, rawConfs),
+      edits: 0,
+      exact: true,
+      region: regionName || 'Unknown',
+      regionProb: regionProb || 0,
+      topRegions: topRegions || [],
+      countryLabel: countryLabelFor(regionName || 'Unknown'),
+      isForeign: true
+    };
+  }
+
+  function decodePlateUniversalFromProbs(slotProbs, regionName, regionProb, topRegions, options) {
+    const opts = options || {};
+    const forceForeign = Boolean(opts.forceForeign);
+    const active = extractActiveSlots(slotProbs, false);
+    if (active.length < 4) return null;
+
+    const rawText = active.map(s => s.topChar).join('');
+    const hasQwx = active.some(s => (s.topChar === 'Q' || s.topChar === 'W' || s.topChar === 'X') && s.topProb >= 0.58);
+    const foreignRegionStrong = Boolean(
+      regionName &&
+      regionName !== 'Turkey' &&
+      regionName !== 'Unknown' &&
+      regionProb >= 0.45
+    );
+
+    // 1. Force foreign or clearly non-Turkish plate: preserve verbatim, never coerce to TR!
+    if (forceForeign || foreignRegionStrong || hasQwx) {
+      const f = decodeForeignFromActiveSlots(active, regionName, regionProb, topRegions);
+      if (f && f.ocrConf >= 0.40) return f;
+    }
+
+    // 2. Turkey dominant (or Unknown with very clean TR format)
+    const allowStripTr = (regionName === 'Turkey');
+    const trCand = decodeTrFromActiveSlots(active, allowStripTr, regionName, regionProb, topRegions);
+
+    if (regionName === 'Turkey' && trCand) {
+      // Also check edge-rescued sequence in case a subtle boundary char had moderate PAD prob
+      const rescued = extractActiveSlots(slotProbs, true);
+      if (rescued.length > active.length) {
+        const rTr = decodeTrFromActiveSlots(rescued, true, regionName, regionProb, topRegions);
+        if (rTr && rTr.exact && rTr.minSlotP >= 0.52 && rTr.ocrConf >= 0.72) {
+          return rTr;
+        }
+      }
+      return trCand;
+    }
+
+    // 3. Unknown region: accept clean TR plate if 0-1 edit and high confidence
+    if (trCand && trCand.edits <= 1 && trCand.ocrConf >= 0.74 && !hasQwx) {
+      // Guard against Azerbaijan 99 AA 123 being coerced into TR 09 AA 123
+      if (!(rawText.startsWith('99') && trCand.compact.startsWith('09'))) {
+        return trCand;
+      }
+    }
+
+    // 4. Fallback: NEVER discard valid foreign / unlisted plates (Iraq, Syria, Iran, Russia, diplomatic...)
+    const fallbackForeign = decodeForeignFromActiveSlots(active, regionName || 'Unknown', regionProb || 0, topRegions);
+    if (fallbackForeign && fallbackForeign.ocrConf >= 0.40) {
+      return fallbackForeign;
+    }
+
+    return trCand || null;
+  }
+
+  /* ==========================================================================
+     Image Loading (EXIF + HEIC), Tilt Estimation & Multi-Variant Cropping
+     ========================================================================== */
+  let heicScriptPromise = null;
+
+  function loadHeicTo() {
+    if (global.HeicTo && typeof global.HeicTo.heicTo === 'function') return Promise.resolve(global.HeicTo);
+    if (typeof global.heicTo === 'function') return Promise.resolve({ heicTo: global.heicTo });
+    if (heicScriptPromise) return heicScriptPromise;
+    heicScriptPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = HEIC_SCRIPT_URL;
+      s.async = true;
+      s.crossOrigin = 'anonymous';
+      s.onload = () => {
+        if (global.HeicTo && typeof global.HeicTo.heicTo === 'function') resolve(global.HeicTo);
+        else if (typeof global.heicTo === 'function') resolve({ heicTo: global.heicTo });
+        else reject(new Error('HEIC çözücü başlatılamadı.'));
+      };
+      s.onerror = () => {
+        heicScriptPromise = null;
+        reject(new Error('HEIC dönüştürücü yüklenemedi.'));
+      };
+      document.head.appendChild(s);
+    });
+    return heicScriptPromise;
+  }
+
+  function isHeicFile(file) {
+    if (!file) return false;
+    const name = String(file.name || '').toLowerCase();
+    const type = String(file.type || '').toLowerCase();
+    return type.includes('heic') || type.includes('heif') || name.endsWith('.heic') || name.endsWith('.heif');
+  }
+
+  async function loadImageSource(file) {
+    let targetBlob = file;
+    if (isHeicFile(file)) {
+      const mod = await loadHeicTo();
+      targetBlob = await mod.heicTo({ blob: file, type: 'image/jpeg', quality: 0.92 });
+    }
+    if (typeof global.createImageBitmap === 'function') {
+      try {
+        return await global.createImageBitmap(targetBlob, { imageOrientation: 'from-image' });
+      } catch (e) {
+        try {
+          return await global.createImageBitmap(targetBlob);
+        } catch (e2) {}
+      }
+    }
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+      reader.readAsDataURL(targetBlob);
+    });
+    return await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Görüntü çözümlenemedi.'));
+      img.src = dataUrl;
+    });
+  }
+
+  function downscaleToCanvas(source, maxDim) {
+    const srcW = source.videoWidth || source.naturalWidth || source.width;
+    const srcH = source.videoHeight || source.naturalHeight || source.height;
+    const limit = maxDim || 2400;
+    const longest = Math.max(srcW, srcH);
+    const scale = longest > limit ? limit / longest : 1;
+    const dw = Math.max(16, Math.round(srcW * scale));
+    const dh = Math.max(16, Math.round(srcH * scale));
+    const c = document.createElement('canvas');
+    c.width = dw;
+    c.height = dh;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, dw, dh);
+    return c;
+  }
+
+  function computePercentiles(grays, w, h, lowPct, highPct) {
+    const hist = new Uint32Array(256);
+    const x0 = Math.floor(w * 0.04);
+    const x1 = Math.max(x0 + 1, Math.floor(w * 0.96));
+    const y0 = Math.floor(h * 0.06);
+    const y1 = Math.max(y0 + 1, Math.floor(h * 0.94));
+    let total = 0;
+    for (let y = y0; y < y1; y++) {
+      const row = y * w;
+      for (let x = x0; x < x1; x++) {
+        hist[grays[row + x]]++;
+        total++;
+      }
+    }
+    if (total === 0) return { pLow: 0, pHigh: 255 };
+    const loT = total * lowPct;
+    const hiT = total * highPct;
+    let cum = 0;
+    let pLow = 0;
+    let pHigh = 255;
+    let gotLo = false;
+    for (let i = 0; i < 256; i++) {
+      cum += hist[i];
+      if (!gotLo && cum >= loT) { pLow = i; gotLo = true; }
+      if (cum >= hiT) { pHigh = i; break; }
+    }
+    if (pHigh - pLow < 20) {
+      pLow = Math.max(0, pLow - 12);
+      pHigh = Math.min(255, pHigh + 12);
+    }
+    return { pLow, pHigh };
+  }
+
+  function applyLightingMode(canvas, mode) {
+    if (!mode || mode === 'raw') return canvas;
+    const w = canvas.width;
+    const h = canvas.height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    const grays = new Uint8Array(w * h);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      grays[p] = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+    }
+
+    let lowPct = 0.03, highPct = 0.95, gamma = 1.0, sharpAmt = 0;
+    if (mode === 'contrast') { lowPct = 0.03; highPct = 0.95; gamma = 1.0; sharpAmt = 0.35; }
+    else if (mode === 'anti-glare') { lowPct = 0.05; highPct = 0.98; gamma = 1.45; sharpAmt = 0.2; }
+    else if (mode === 'shadow-lift') { lowPct = 0.02; highPct = 0.94; gamma = 0.68; sharpAmt = 0.25; }
+
+    const { pLow, pHigh } = computePercentiles(grays, w, h, lowPct, highPct);
+    const span = Math.max(20, pHigh - pLow);
+
+    const lut = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      let norm = (i - pLow) / span;
+      if (norm < 0) norm = 0;
+      else if (norm > 1) norm = 1;
+      lut[i] = Math.round(Math.pow(norm, gamma) * 255);
+    }
+
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = lut[d[i]];
+      d[i + 1] = lut[d[i + 1]];
+      d[i + 2] = lut[d[i + 2]];
+    }
+
+    if (sharpAmt > 0) {
+      const copy = new Uint8ClampedArray(d);
+      const stride = w * 4;
+      for (let y = 1; y < h - 1; y++) {
+        for (let x = 1; x < w - 1; x++) {
+          const idx = (y * w + x) * 4;
+          for (let c = 0; c < 3; c++) {
+            const center = copy[idx + c];
+            const blur = (
+              copy[idx - stride + c] + copy[idx + stride + c] +
+              copy[idx - 4 + c] + copy[idx + 4 + c] + center * 4
+            ) * 0.125;
+            const v = center + (center - blur) * sharpAmt;
+            d[idx + c] = v < 0 ? 0 : (v > 255 ? 255 : v);
+          }
+        }
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return canvas;
+  }
+
+  function estimatePlateTiltAngle(sourceCanvas, box) {
+    if (!box || box.width < 20 || box.height < 10) return { angleDeg: 0, strength: 0 };
+    const srcW = sourceCanvas.width;
+    const srcH = sourceCanvas.height;
+    const padX = box.width * 0.18;
+    const padY = box.height * 0.35;
+    const sx = Math.max(0, Math.floor(box.x - padX));
+    const sy = Math.max(0, Math.floor(box.y - padY));
+    const sw = Math.min(srcW - sx, Math.ceil(box.width + padX * 2));
+    const sh = Math.min(srcH - sy, Math.ceil(box.height + padY * 2));
+    if (sw < 16 || sh < 12) return { angleDeg: 0, strength: 0 };
+
+    const aw = 160;
+    const ah = Math.max(36, Math.round((sh / sw) * aw));
+    const c = document.createElement('canvas');
+    c.width = aw;
+    c.height = ah;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, aw, ah);
+    const d = ctx.getImageData(0, 0, aw, ah).data;
+    const g = new Float32Array(aw * ah);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      g[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    }
+
+    // 71 bins for angles -35..+35 degrees
+    const bins = new Float32Array(71);
+    let totalWeight = 0;
+    const radToDeg = 180 / Math.PI;
+    for (let y = 1; y < ah - 1; y++) {
+      for (let x = 1; x < aw - 1; x++) {
+        const idx = y * aw + x;
+        const gx = -g[idx - aw - 1] + g[idx - aw + 1] - 2 * g[idx - 1] + 2 * g[idx + 1] - g[idx + aw - 1] + g[idx + aw + 1];
+        const gy = -g[idx - aw - 1] - 2 * g[idx - aw] - g[idx - aw + 1] + g[idx + aw - 1] + 2 * g[idx + aw] + g[idx + aw + 1];
+        const agx = Math.abs(gx);
+        const agy = Math.abs(gy);
+        const mag = Math.hypot(gx, gy);
+        // Focus on strong near-horizontal edges (plate top/bottom borders)
+        if (mag < 65 || agy < agx * 1.35) continue;
+        let angle = Math.atan2(-gx, gy) * radToDeg;
+        if (angle > 90) angle -= 180;
+        if (angle < -90) angle += 180;
+        if (angle < -35 || angle > 35) continue;
+        const bin = Math.round(angle + 35);
+        if (bin >= 0 && bin <= 70) {
+          bins[bin] += mag;
+          totalWeight += mag;
+        }
+      }
+    }
+    if (totalWeight <= 0) return { angleDeg: 0, strength: 0 };
+
+    // Smooth with 3-bin kernel
+    let bestBin = 35;
+    let bestVal = -1;
+    for (let i = 1; i < 70; i++) {
+      const val = bins[i - 1] * 0.25 + bins[i] * 0.5 + bins[i + 1] * 0.25;
+      if (val > bestVal) {
+        bestVal = val;
+        bestBin = i;
+      }
+    }
+    const strength = bestVal / totalWeight;
+    const rawAngle = bestBin - 35;
+    if (strength < 0.075 || Math.abs(rawAngle) < 3) {
+      return { angleDeg: 0, strength };
+    }
+    return { angleDeg: rawAngle, strength };
+  }
+
+  function renderPlateCropCanvas(sourceCanvas, box, opts) {
+    const o = opts || {};
+    const outW = o.outW || OCR_W;
+    const outH = o.outH || OCR_H;
+    const srcW = sourceCanvas.width;
+    const srcH = sourceCanvas.height;
+    const angleDeg = o.angleDeg || 0;
+    const mode = o.mode || 'raw';
+
+    const target = document.createElement('canvas');
+    target.width = outW;
+    target.height = outH;
+    const tctx = target.getContext('2d', { willReadFrequently: true });
+    tctx.fillStyle = '#000';
+    tctx.fillRect(0, 0, outW, outH);
+    tctx.imageSmoothingEnabled = true;
+    tctx.imageSmoothingQuality = 'high';
+
+    if (!box) {
+      tctx.drawImage(sourceCanvas, 0, 0, srcW, srcH, 0, 0, outW, outH);
+      return applyLightingMode(target, mode);
+    }
+
+    const padLeft = typeof o.padLeft === 'number' ? o.padLeft : (typeof o.padX === 'number' ? o.padX : 0.06);
+    const padRight = typeof o.padRight === 'number' ? o.padRight : (typeof o.padX === 'number' ? o.padX : 0.06);
+    const padY = typeof o.padY === 'number' ? o.padY : 0.08;
+
+    const cropW = box.width * (1 + padLeft + padRight);
+    const cropH = box.height * (1 + padY * 2);
+
+    if (Math.abs(angleDeg) < 0.5) {
+      const sx = Math.max(0, box.x - box.width * padLeft);
+      const sy = Math.max(0, box.y - box.height * padY);
+      const ex = Math.min(srcW, box.x + box.width * (1 + padRight));
+      const ey = Math.min(srcH, box.y + box.height * (1 + padY));
+      const sw = Math.max(8, ex - sx);
+      const sh = Math.max(8, ey - sy);
+      tctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+    } else {
+      const cx = box.x + box.width * 0.5 + box.width * (padRight - padLeft) * 0.5;
+      const cy = box.y + box.height * 0.5;
+      const rad = (-angleDeg * Math.PI) / 180;
+      tctx.save();
+      tctx.translate(outW * 0.5, outH * 0.5);
+      tctx.scale(outW / Math.max(8, cropW), outH / Math.max(8, cropH));
+      tctx.rotate(rad);
+      tctx.translate(-cx, -cy);
+      tctx.drawImage(sourceCanvas, 0, 0);
+      tctx.restore();
+    }
+
+    return applyLightingMode(target, mode);
+  }
+
+  /* ==========================================================================
+     Cache API Streaming Downloader
+     ========================================================================== */
+  async function fetchCachedBuffer(url, label, onProgress) {
+    let cache = null;
+    if (typeof global.caches !== 'undefined') {
+      try {
+        cache = await global.caches.open(MODEL_CACHE_NAME);
+        const hit = await cache.match(url);
+        if (hit && hit.ok) {
+          const buf = await hit.arrayBuffer();
+          if (buf.byteLength > 100000) {
+            if (typeof onProgress === 'function') onProgress(`${label} (önbellekten)`, 100);
+            return buf;
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (typeof onProgress === 'function') onProgress(`${label} indiriliyor...`, 2);
+    const resp = await fetch(url, { mode: 'cors' });
+    if (!resp.ok) throw new Error(`${label} indirilemedi (HTTP ${resp.status})`);
+
+    const totalBytes = parseInt(resp.headers.get('content-length') || '0', 10);
+    let buffer;
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let received = 0;
+      let lastPct = -1;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.byteLength;
+          if (typeof onProgress === 'function' && totalBytes > 0) {
+            const pct = Math.min(100, Math.floor((received / totalBytes) * 100));
+            if (pct !== lastPct && (pct % 4 === 0 || pct === 100)) {
+              lastPct = pct;
+              onProgress(`${label} indiriliyor... %${pct}`, pct);
+            }
+          }
+        }
+      }
+      const merged = new Uint8Array(received);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        merged.set(chunks[i], off);
+        off += chunks[i].byteLength;
+      }
+      buffer = merged.buffer;
+    } else {
+      buffer = await resp.arrayBuffer();
+    }
+
+    if (buffer.byteLength < 100000) {
+      throw new Error(`${label} dosyası bozuk veya eksik.`);
+    }
+
+    if (cache) {
+      try {
+        await cache.put(url, new Response(buffer.slice(0), {
+          headers: { 'Content-Type': 'application/octet-stream' }
+        }));
+      } catch (e) {}
+    }
+    return buffer;
+  }
+
+  /* ==========================================================================
+     Geometry Helpers
+     ========================================================================== */
+  function computeIoU(a, b) {
+    const ix1 = Math.max(a.x, b.x);
+    const iy1 = Math.max(a.y, b.y);
+    const ix2 = Math.min(a.x + a.width, b.x + b.width);
+    const iy2 = Math.min(a.y + a.height, b.y + b.height);
+    const iw = Math.max(0, ix2 - ix1);
+    const ih = Math.max(0, iy2 - iy1);
+    const inter = iw * ih;
+    if (inter <= 0) return 0;
+    const union = a.width * a.height + b.width * b.height - inter;
+    return union > 0 ? inter / union : 0;
+  }
+
+  function applyNMS(boxes, iouThreshold) {
+    const sorted = boxes.slice().sort((a, b) => b.score - a.score);
+    const kept = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const cand = sorted[i];
+      let suppressed = false;
+      for (let j = 0; j < kept.length; j++) {
+        if (computeIoU(cand, kept[j]) >= iouThreshold) {
+          suppressed = true;
+          break;
+        }
+      }
+      if (!suppressed) kept.push(cand);
+    }
+    return kept;
+  }
+
+  /* ==========================================================================
+     Main Engine Controller
+     ========================================================================== */
+  const Engine = {
+    engineMode: 'none', // 'none' | 'onnx' | 'tesseract'
+    detSession: null,
+    ocrSession: null,
+    detSize: 640,
+    detSourceUrl: '',
+    ocrSourceUrl: '',
+    initPromise: null,
+    tesseractWorker: null,
+    tesseractPromise: null,
+    detCanvas: null,
+    ocrCanvas: null,
+
+    PLATE_REGIONS,
+    REGION_TO_COUNTRY_LABEL,
+    countryLabelFor,
+    formatForeignPlate,
+    decodePlateUniversalFromProbs,
+    estimatePlateTiltAngle,
+    loadImageSource,
+    downscaleToCanvas,
+
+    async getCacheStatus() {
+      if (typeof global.caches === 'undefined') {
+        return { supported: false, cachedCount: 0, totalBytes: 0, ready: false };
+      }
+      try {
+        const cache = await global.caches.open(MODEL_CACHE_NAME);
+        const keys = await cache.keys();
+        let totalBytes = 0;
+        let hasDet = false;
+        let hasOcr = false;
+        for (let i = 0; i < keys.length; i++) {
+          const url = keys[i].url;
+          if (DETECTOR_SOURCES.some(s => url.endsWith(s.url.replace('./', '/')) || url === s.url)) hasDet = true;
+          if (OCR_SOURCES.some(s => url.endsWith(s.url.replace('./', '/')) || url === s.url)) hasOcr = true;
+          const resp = await cache.match(keys[i]);
+          if (resp) {
+            const buf = await resp.arrayBuffer();
+            totalBytes += buf.byteLength;
+          }
+        }
+        return {
+          supported: true,
+          cachedCount: keys.length,
+          totalBytes,
+          ready: hasDet && hasOcr,
+          hasDet,
+          hasOcr
+        };
+      } catch (e) {
+        return { supported: true, cachedCount: 0, totalBytes: 0, ready: false };
+      }
+    },
+
+    async clearModelCache() {
+      this.detSession = null;
+      this.ocrSession = null;
+      this.initPromise = null;
+      this.engineMode = 'none';
+      if (typeof global.caches !== 'undefined') {
+        const keys = await global.caches.keys();
+        for (let i = 0; i < keys.length; i++) {
+          if (keys[i].startsWith('kmo-alpr-models')) {
+            await global.caches.delete(keys[i]);
+          }
+        }
+      }
+      return true;
+    },
+
+    async init(onProgress) {
+      if (this.detSession && this.ocrSession) {
+        this.engineMode = 'onnx';
+        return true;
+      }
+      if (this.initPromise) return this.initPromise;
+
+      this.initPromise = (async () => {
+        if (typeof global.ort === 'undefined' || !global.ort.InferenceSession) {
+          throw new Error('onnxruntime-web yüklenemedi.');
+        }
+
+        // Single-threaded SIMD WASM (works on GitHub Pages without COOP/COEP headers)
+        if (global.ort.env && global.ort.env.wasm) {
+          global.ort.env.wasm.numThreads = 1;
+          global.ort.env.wasm.simd = true;
+          global.ort.env.wasm.wasmPaths = ORT_WASM_PATH;
+        }
+
+        let detBuf = null;
+        let detSrc = null;
+        let lastErr = null;
+        for (let i = 0; i < DETECTOR_SOURCES.length; i++) {
+          const src = DETECTOR_SOURCES[i];
+          try {
+            detBuf = await fetchCachedBuffer(src.url, src.label, (msg, pct) => {
+              if (typeof onProgress === 'function') onProgress(msg, Math.round((pct || 0) * 0.55));
+            });
+            detSrc = src;
+            break;
+          } catch (e) {
+            lastErr = e;
+            console.warn('Detector source failed:', src.url, e);
+          }
+        }
+        if (!detBuf || !detSrc) throw lastErr || new Error('Plaka tespit modeli yüklenemedi.');
+
+        let ocrBuf = null;
+        let ocrSrc = null;
+        for (let i = 0; i < OCR_SOURCES.length; i++) {
+          const src = OCR_SOURCES[i];
+          try {
+            ocrBuf = await fetchCachedBuffer(src.url, src.label, (msg, pct) => {
+              if (typeof onProgress === 'function') onProgress(msg, 55 + Math.round((pct || 0) * 0.40));
+            });
+            ocrSrc = src;
+            break;
+          } catch (e) {
+            lastErr = e;
+            console.warn('OCR source failed:', src.url, e);
+          }
+        }
+        if (!ocrBuf || !ocrSrc) throw lastErr || new Error('Plaka okuma modeli yüklenemedi.');
+
+        if (typeof onProgress === 'function') onProgress('Yerel ONNX motoru başlatılıyor...', 96);
+        const sessOpts = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
+        const [detSess, ocrSess] = await Promise.all([
+          global.ort.InferenceSession.create(detBuf, sessOpts),
+          global.ort.InferenceSession.create(ocrBuf, sessOpts)
+        ]);
+
+        this.detSession = detSess;
+        this.ocrSession = ocrSess;
+        this.detSize = detSrc.detSize;
+        this.detSourceUrl = detSrc.url;
+        this.ocrSourceUrl = ocrSrc.url;
+        this.engineMode = 'onnx';
+        if (typeof onProgress === 'function') onProgress('Yerel motor hazır (çevrimdışı kullanılabilir)', 100);
+        return true;
+      })().catch((err) => {
+        console.warn('ONNX init failed, will use Tesseract fallback:', err);
+        this.initPromise = null;
+        this.detSession = null;
+        this.ocrSession = null;
+        this.engineMode = 'tesseract';
+        return false;
+      });
+
+      return this.initPromise;
+    },
+
+    async preloadModels(onProgress) {
+      return await this.init(onProgress);
+    },
+
+    async detectPlatesOnnx(sourceCanvas, scoreThr) {
+      if (!this.detSession || typeof global.ort === 'undefined') return [];
+      const thr = typeof scoreThr === 'number' ? scoreThr : 0.22;
+      const srcW = sourceCanvas.width;
+      const srcH = sourceCanvas.height;
+      const S = this.detSize || 640;
+      if (srcW < 8 || srcH < 8) return [];
+
+      const scale = Math.min(S / srcW, S / srcH);
+      const nw = Math.max(1, Math.round(srcW * scale));
+      const nh = Math.max(1, Math.round(srcH * scale));
+      const padX = Math.floor((S - nw) / 2);
+      const padY = Math.floor((S - nh) / 2);
+
+      if (!this.detCanvas || this.detCanvas.width !== S) {
+        this.detCanvas = document.createElement('canvas');
+        this.detCanvas.width = S;
+        this.detCanvas.height = S;
+      }
+      const dctx = this.detCanvas.getContext('2d', { willReadFrequently: true });
+      dctx.fillStyle = 'rgb(114, 114, 114)';
+      dctx.fillRect(0, 0, S, S);
+      dctx.imageSmoothingEnabled = true;
+      dctx.imageSmoothingQuality = 'high';
+      dctx.drawImage(sourceCanvas, 0, 0, srcW, srcH, padX, padY, nw, nh);
+
+      const rgba = dctx.getImageData(0, 0, S, S).data;
+      const planeSize = S * S;
+      const inputData = new Float32Array(3 * planeSize);
+      const inv255 = 1.0 / 255.0;
+      for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
+        inputData[p] = rgba[i] * inv255;
+        inputData[planeSize + p] = rgba[i + 1] * inv255;
+        inputData[2 * planeSize + p] = rgba[i + 2] * inv255;
+      }
+
+      const inputName = (this.detSession.inputNames && this.detSession.inputNames[0]) || 'images';
+      const outputName = (this.detSession.outputNames && this.detSession.outputNames[0]) || 'output0';
+      const tensor = new global.ort.Tensor('float32', inputData, [1, 3, S, S]);
+      const feeds = {};
+      feeds[inputName] = tensor;
+      const results = await this.detSession.run(feeds);
+      const outTensor = results[outputName] || results[Object.keys(results)[0]];
+      if (!outTensor || !outTensor.data) return [];
+
+      const out = outTensor.data;
+      const dims = outTensor.dims || [];
+      let rowLen = 7;
+      let numRows = 0;
+      if (dims.length === 2) {
+        numRows = dims[0];
+        rowLen = dims[1];
+      } else if (dims.length === 3) {
+        numRows = dims[1];
+        rowLen = dims[2];
+      } else {
+        numRows = Math.floor(out.length / 7);
+      }
+
+      const boxes = [];
+      for (let i = 0; i < numRows; i++) {
+        const base = i * rowLen;
+        if (rowLen < 6) break;
+        let x1, y1, x2, y2, score;
+        if (rowLen >= 7) {
+          x1 = out[base + 1]; y1 = out[base + 2]; x2 = out[base + 3]; y2 = out[base + 4]; score = out[base + 6];
+        } else {
+          x1 = out[base]; y1 = out[base + 1]; x2 = out[base + 2]; y2 = out[base + 3]; score = out[base + 4];
+        }
+        if (score < thr) continue;
+        if (x2 <= 1.5 && y2 <= 1.5 && x1 <= 1.5 && y1 <= 1.5) {
+          x1 *= S; y1 *= S; x2 *= S; y2 *= S;
+        }
+        const ox1 = Math.max(0, (x1 - padX) / scale);
+        const oy1 = Math.max(0, (y1 - padY) / scale);
+        const ox2 = Math.min(srcW, (x2 - padX) / scale);
+        const oy2 = Math.min(srcH, (y2 - padY) / scale);
+        const bw = ox2 - ox1;
+        const bh = oy2 - oy1;
+        if (bw < 14 || bh < 6) continue;
+        boxes.push({ x: ox1, y: oy1, width: bw, height: bh, score });
+      }
+      return applyNMS(boxes, 0.45);
+    },
+
+    async detectPlatesMultiScaleOnnx(sourceCanvas, opts, onProgress) {
+      const o = opts || {};
+      const w = sourceCanvas.width;
+      const h = sourceCanvas.height;
+      const deepScan = o.deepScan !== false;
+      const thr = typeof o.scoreThreshold === 'number' ? o.scoreThreshold : 0.20;
+
+      if (typeof onProgress === 'function') onProgress('Tam kare taranıyor...');
+      const allBoxes = await this.detectPlatesOnnx(sourceCanvas, thr);
+      let tileCount = 1;
+
+      // Always run 5 overlapping tiles on wide photos so distant 2nd/3rd cars aren't missed
+      if (deepScan && Math.max(w, h) >= 850) {
+        const tw = Math.floor(w * 0.58);
+        const th = Math.floor(h * 0.58);
+        const tiles = [
+          { x: 0, y: 0, width: tw, height: th },
+          { x: w - tw, y: 0, width: tw, height: th },
+          { x: 0, y: h - th, width: tw, height: th },
+          { x: w - tw, y: h - th, width: tw, height: th },
+          { x: Math.floor(w * 0.20), y: Math.floor(h * 0.20), width: Math.floor(w * 0.60), height: Math.floor(h * 0.60) }
+        ];
+        for (let t = 0; t < tiles.length; t++) {
+          const tl = tiles[t];
+          if (tl.width < 60 || tl.height < 60) continue;
+          if (typeof onProgress === 'function') {
+            onProgress(`Çoklu araç ızgara taraması (${t + 1}/${tiles.length})...`);
+          }
+          const tileCanvas = document.createElement('canvas');
+          tileCanvas.width = tl.width;
+          tileCanvas.height = tl.height;
+          tileCanvas.getContext('2d').drawImage(sourceCanvas, tl.x, tl.y, tl.width, tl.height, 0, 0, tl.width, tl.height);
+          const tb = await this.detectPlatesOnnx(tileCanvas, Math.max(0.18, thr - 0.02));
+          tileCount++;
+          for (let j = 0; j < tb.length; j++) {
+            const zb = tb[j];
+            allBoxes.push({
+              x: zb.x + tl.x,
+              y: zb.y + tl.y,
+              width: zb.width,
+              height: zb.height,
+              score: zb.score * 0.98
+            });
+          }
+        }
+      }
+
+      const merged = applyNMS(allBoxes, 0.42).slice(0, 8);
+      return { boxes: merged, tileCount };
+    },
+
+    async readSingleCropOnnx(sourceCanvas, box, cropOpts, decodeOpts) {
+      if (!this.ocrSession || typeof global.ort === 'undefined') return null;
+      const c = renderPlateCropCanvas(sourceCanvas, box, {
+        outW: OCR_W,
+        outH: OCR_H,
+        padX: cropOpts.padX,
+        padY: cropOpts.padY,
+        padLeft: cropOpts.padLeft,
+        padRight: cropOpts.padRight,
+        angleDeg: cropOpts.angleDeg || 0,
+        mode: cropOpts.mode || 'raw'
+      });
+
+      const rgba = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, OCR_W, OCR_H).data;
+      const rgb = new Uint8Array(OCR_W * OCR_H * 3);
+      for (let i = 0, p = 0; i < rgba.length; i += 4, p += 3) {
+        rgb[p] = rgba[i];
+        rgb[p + 1] = rgba[i + 1];
+        rgb[p + 2] = rgba[i + 2];
+      }
+
+      const inputName = (this.ocrSession.inputNames && this.ocrSession.inputNames[0]) || 'input';
+      const tensor = new global.ort.Tensor('uint8', rgb, [1, OCR_H, OCR_W, 3]);
+      const feeds = {};
+      feeds[inputName] = tensor;
+      const results = await this.ocrSession.run(feeds);
+
+      let plateTensor = results.plate || null;
+      let regionTensor = results.region || null;
+      const keys = Object.keys(results);
+      for (let i = 0; i < keys.length; i++) {
+        const t = results[keys[i]];
+        if (!t || !t.dims) continue;
+        if (!plateTensor && t.dims.length === 3 && t.dims[1] === OCR_SLOTS) plateTensor = t;
+        else if (!plateTensor && t.data && t.data.length === OCR_SLOTS * OCR_ALPHABET.length) plateTensor = t;
+        if (!regionTensor && t.dims.length === 2 && t.dims[1] === PLATE_REGIONS.length) regionTensor = t;
+        else if (!regionTensor && t.data && t.data.length === PLATE_REGIONS.length) regionTensor = t;
+      }
+      if (!plateTensor || !plateTensor.data) return null;
+
+      const alphaLen = OCR_ALPHABET.length;
+      const slotProbs = [];
+      for (let s = 0; s < OCR_SLOTS; s++) {
+        slotProbs.push(ensureSoftmaxProbs(plateTensor.data, s * alphaLen, alphaLen));
+      }
+
+      let regionName = 'Unknown';
+      let regionProb = 0;
+      let topRegions = [];
+      if (regionTensor && regionTensor.data && regionTensor.data.length >= PLATE_REGIONS.length) {
+        const regProbs = ensureSoftmaxProbs(regionTensor.data, 0, PLATE_REGIONS.length);
+        topRegions = getTopRegions(regProbs, 3);
+        if (topRegions.length > 0) {
+          regionName = topRegions[0].region;
+          regionProb = topRegions[0].prob;
+        }
+      }
+
+      const decoded = decodePlateUniversalFromProbs(slotProbs, regionName, regionProb, topRegions, decodeOpts);
+      if (!decoded) return null;
+      return {
+        ...decoded,
+        angleDeg: cropOpts.angleDeg || 0,
+        variantUsed: `${cropOpts.mode || 'raw'} pad=${(cropOpts.padX || 0).toFixed(2)} ang=${cropOpts.angleDeg || 0}°`,
+        _cropOpts: cropOpts
+      };
+    },
+
+    async readBoxMultiVariantOnnx(sourceCanvas, box, options) {
+      const opts = options || {};
+      const deepTta = opts.deepTta !== false;
+      const decodeOpts = { forceForeign: Boolean(opts.forceForeign) };
+
+      const tilt = box ? estimatePlateTiltAngle(sourceCanvas, box) : { angleDeg: 0, strength: 0 };
+      const estAngle = tilt.angleDeg || 0;
+
+      // Phase 1: ALWAYS evaluate BOTH tight AND wide horizontal crops (fixes premature truncation!)
+      const phase1 = box
+        ? [
+            { padX: 0.06, padY: 0.06, angleDeg: 0, mode: 'raw' },
+            { padX: 0.16, padY: 0.10, angleDeg: 0, mode: 'raw' }
+          ]
+        : [
+            { padX: 0, padY: 0, angleDeg: 0, mode: 'raw' },
+            { padX: 0, padY: 0, angleDeg: 0, mode: 'contrast' }
+          ];
+
+      const allReads = [];
+      const evalList = async (list) => {
+        for (let i = 0; i < list.length; i++) {
+          const r = await this.readSingleCropOnnx(sourceCanvas, box, list[i], decodeOpts);
+          if (r) allReads.push(r);
+        }
+      };
+
+      await evalList(phase1);
+
+      const getCurrentBest = () => this.selectBestCompleteCandidate(allReads);
+      let curBest = getCurrentBest();
+      const uniquePhase1 = new Set(allReads.map(r => r.compact));
+
+      // Phase 2: Deskew, wider pad, and lighting recovery
+      const needPhase2 = deepTta && box && (
+        Math.abs(estAngle) >= 5 ||
+        uniquePhase1.size !== 1 ||
+        !curBest ||
+        curBest.ocrConf < 0.88 ||
+        curBest.minSlotP < 0.72
+      );
+
+      if (needPhase2) {
+        const phase2 = [];
+        if (Math.abs(estAngle) >= 5) {
+          phase2.push({ padX: 0.12, padY: 0.10, angleDeg: estAngle, mode: 'raw' });
+          phase2.push({ padX: 0.18, padY: 0.12, angleDeg: estAngle, mode: 'contrast' });
+        }
+        phase2.push({ padX: 0.24, padY: 0.12, angleDeg: estAngle, mode: 'raw' });
+        phase2.push({ padX: 0.14, padY: 0.10, angleDeg: estAngle, mode: 'anti-glare' });
+        phase2.push({ padX: 0.14, padY: 0.10, angleDeg: estAngle, mode: 'shadow-lift' });
+        await evalList(phase2);
+        curBest = getCurrentBest();
+      }
+
+      // Phase 3: Angle sweep when still low confidence or unreadable
+      const needPhase3 = deepTta && box && (
+        !curBest || curBest.ocrConf < 0.78 || curBest.minSlotP < 0.65
+      );
+      if (needPhase3) {
+        const sweep = [-12, 12, -24, 24].filter(a => Math.abs(a - estAngle) >= 5);
+        await evalList(sweep.map(a => ({ padX: 0.16, padY: 0.12, angleDeg: a, mode: 'contrast' })));
+        curBest = getCurrentBest();
+      }
+
+      if (!curBest) return null;
+
+      // Render crisp 256x128 preview thumbnail of winning deskewed crop
+      let cropDataUrl = '';
+      try {
+        const previewCanvas = renderPlateCropCanvas(sourceCanvas, box, {
+          outW: 256,
+          outH: 128,
+          padX: curBest._cropOpts.padX,
+          padY: curBest._cropOpts.padY,
+          angleDeg: curBest._cropOpts.angleDeg || 0,
+          mode: curBest._cropOpts.mode || 'raw'
+        });
+        cropDataUrl = previewCanvas.toDataURL('image/jpeg', 0.90);
+      } catch (e) {}
+
+      const clean = { ...curBest };
+      delete clean._cropOpts;
+      return {
+        ...clean,
+        detScore: box ? (box.score || 1) : clean.ocrConf,
+        box: box || null,
+        cropDataUrl,
+        variantCount: allReads.length,
+        estimatedTiltDeg: estAngle
+      };
+    },
+
+    // Substring Dominance (Completeness Rule): prevents tight truncated reads from winning
+    selectBestCompleteCandidate(reads) {
+      if (!reads || reads.length === 0) return null;
+
+      const byCompact = new Map();
+      for (let i = 0; i < reads.length; i++) {
+        const r = reads[i];
+        const key = r.compact || compactPlate(r.plate);
+        if (!key) continue;
+        let entry = byCompact.get(key);
+        if (!entry) {
+          entry = { best: r, count: 0, totalConf: 0 };
+          byCompact.set(key, entry);
+        }
+        entry.count++;
+        entry.totalConf += r.ocrConf;
+        if (r.score > entry.best.score) entry.best = r;
+      }
+
+      const entries = Array.from(byCompact.values()).map(e => ({
+        ...e.best,
+        count: e.count,
+        rank: e.best.score + Math.min(0.22, (e.count - 1) * 0.08) + (e.best.exact ? 0.05 : 0)
+      }));
+
+      // Apply substring dominance: if B strictly contains A and is confident, boost B & penalize truncated A
+      for (let i = 0; i < entries.length; i++) {
+        const a = entries[i];
+        for (let j = 0; j < entries.length; j++) {
+          if (i === j) continue;
+          const b = entries[j];
+          if (
+            b.compact.length > a.compact.length &&
+            b.compact.includes(a.compact) &&
+            b.minSlotP >= 0.58 &&
+            b.ocrConf >= 0.68
+          ) {
+            b.rank += 0.35;
+            a.rank -= 0.45;
+          }
+        }
+      }
+
+      entries.sort((a, b) => b.rank - a.rank);
+      return entries[0];
+    },
+
+    async recognizeFromCanvas(sourceCanvas, options, onProgress) {
+      const opts = options || {};
+      const t0 = performance.now();
+      const hasNeural = await this.init(onProgress);
+
+      if (hasNeural) {
+        const tDet0 = performance.now();
+        const detRes = await this.detectPlatesMultiScaleOnnx(sourceCanvas, opts, onProgress);
+        const detMs = Math.round(performance.now() - tDet0);
+
+        const boxes = detRes.boxes || [];
+        const tOcr0 = performance.now();
+        const candidates = [];
+
+        for (let i = 0; i < boxes.length; i++) {
+          if (typeof onProgress === 'function') {
+            onProgress(`Plaka okunuyor (${i + 1}/${boxes.length})...`, null);
+          }
+          const read = await this.readBoxMultiVariantOnnx(sourceCanvas, boxes[i], opts);
+          if (read) {
+            candidates.push({ ...read, index: i + 1 });
+          }
+        }
+
+        // If detector found nothing (tightly cropped plate photo), try full image directly in CCT-s-v2
+        if (candidates.length === 0) {
+          if (typeof onProgress === 'function') onProgress('Yakın çekim doğrudan okunuyor...', null);
+          const fullBox = { x: 0, y: 0, width: sourceCanvas.width, height: sourceCanvas.height, score: 1 };
+          const fullRead = await this.readBoxMultiVariantOnnx(sourceCanvas, null, opts);
+          if (fullRead && fullRead.ocrConf >= 0.46) {
+            candidates.push({ ...fullRead, box: fullBox, index: 1 });
+          }
+        }
+
+        const ocrMs = Math.round(performance.now() - tOcr0);
+        const totalMs = Math.round(performance.now() - t0);
+
+        // Deduplicate by compact plate keeping highest quality read
+        const uniqueMap = new Map();
+        for (let i = 0; i < candidates.length; i++) {
+          const c = candidates[i];
+          const prev = uniqueMap.get(c.compact);
+          if (!prev || c.ocrConf > prev.ocrConf) {
+            uniqueMap.set(c.compact, c);
+          }
+        }
+        const unique = Array.from(uniqueMap.values()).sort((a, b) => (b.ocrConf * 0.65 + b.detScore * 0.35) - (a.ocrConf * 0.65 + a.detScore * 0.35));
+
+        return {
+          engine: 'onnx',
+          detSize: this.detSize,
+          candidates: unique,
+          allDetections: boxes,
+          timing: { detMs, ocrMs, totalMs, tileCount: detRes.tileCount }
+        };
+      }
+
+      // Tesseract fallback (supports both TR & foreign plates)
+      const fallback = await this.recognizeWithTesseract(sourceCanvas, opts, onProgress);
+      const totalMs = Math.round(performance.now() - t0);
+      return {
+        engine: 'tesseract',
+        detSize: 0,
+        candidates: fallback ? [fallback] : [],
+        allDetections: [],
+        timing: { detMs: 0, ocrMs: totalMs, totalMs, tileCount: 1 }
+      };
+    },
+
+    async recognizeManualCrop(sourceCanvas, rect, options, onProgress) {
+      const opts = options || {};
+      const t0 = performance.now();
+      const hasNeural = await this.init(onProgress);
+      if (!hasNeural) {
+        return await this.recognizeFromCanvas(renderPlateCropCanvas(sourceCanvas, rect, {
+          outW: Math.max(240, Math.round(rect.width)),
+          outH: Math.max(80, Math.round(rect.height)),
+          padX: 0.08, padY: 0.08, mode: 'contrast'
+        }), opts, onProgress);
+      }
+
+      if (typeof onProgress === 'function') onProgress('İşaretlenen bölge analiz ediliyor...', null);
+      const read = await this.readBoxMultiVariantOnnx(sourceCanvas, {
+        x: rect.x, y: rect.y, width: rect.width, height: rect.height, score: 1
+      }, { ...opts, deepTta: true });
+      const totalMs = Math.round(performance.now() - t0);
+      return {
+        engine: 'onnx',
+        detSize: this.detSize,
+        candidates: read ? [{ ...read, index: 1 }] : [],
+        allDetections: [rect],
+        timing: { detMs: 0, ocrMs: totalMs, totalMs, tileCount: 1 }
+      };
+    },
+
+    async getTesseractWorker() {
+      if (this.tesseractWorker) return this.tesseractWorker;
+      if (this.tesseractPromise) return this.tesseractPromise;
+      if (typeof global.Tesseract === 'undefined') {
+        throw new Error('Yedek Tesseract kütüphanesi yüklenemedi.');
+      }
+      this.tesseractPromise = (async () => {
+        const w = await global.Tesseract.createWorker('eng');
+        await w.setParameters({
+          tessedit_char_whitelist: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+          preserve_interword_spaces: '1',
+          tessedit_pageseg_mode: '6'
+        });
+        this.tesseractWorker = w;
+        return w;
+      })().catch((e) => {
+        this.tesseractPromise = null;
+        throw e;
+      });
+      return this.tesseractPromise;
+    },
+
+    async recognizeWithTesseract(sourceCanvas, opts, onProgress) {
+      try {
+        if (typeof onProgress === 'function') onProgress('Yedek OCR (Tesseract) çalıştırılıyor...', null);
+        const w = await this.getTesseractWorker();
+        const scaled = downscaleToCanvas(sourceCanvas, 1200);
+        applyLightingMode(scaled, 'contrast');
+        const res = await w.recognize(scaled);
+        const raw = (res && res.data && res.data.text) || '';
+        const conf = Math.min(1, Math.max(0, Number((res && res.data && res.data.confidence) || 0) / 100));
+        if (!opts.forceForeign) {
+          const tr = extractTurkishPlateDetailed(raw);
+          if (tr) {
+            return {
+              plate: tr.plate,
+              rawText: raw.trim(),
+              compact: compactPlate(tr.plate),
+              isForeign: false,
+              region: 'Turkey',
+              regionProb: conf,
+              topRegions: [{ region: 'Turkey', prob: conf }],
+              countryLabel: countryLabelFor('Turkey'),
+              ocrConf: conf,
+              minSlotP: conf,
+              charConfs: [],
+              edits: tr.edits,
+              exact: tr.exact,
+              detScore: conf,
+              box: null,
+              angleDeg: 0,
+              variantUsed: 'tesseract',
+              cropDataUrl: '',
+              variantCount: 1
+            };
+          }
+        }
+        const f = extractForeignPlateFallback(raw);
+        if (f) {
+          return {
+            ...f,
+            ocrConf: conf,
+            minSlotP: conf,
+            charConfs: [],
+            detScore: conf,
+            box: null,
+            angleDeg: 0,
+            variantUsed: 'tesseract',
+            cropDataUrl: '',
+            variantCount: 1
+          };
+        }
+        return null;
+      } catch (e) {
+        console.warn('Tesseract fallback error:', e);
+        return null;
+      }
+    }
+  };
+
+  global.KmoAlprEngine = Engine;
+})(typeof window !== 'undefined' ? window : globalThis);

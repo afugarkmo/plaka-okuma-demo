@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>KMO Yerel Plaka Okuma Demo (v4)</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css?v=4">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="./icon.svg" alt="KMO" class="brand-icon">
+        <div>
+          <h1>KMO Plaka Okuma Demo</h1>
+          <p class="subtitle">%100 Yerel • Çevrimdışı ONNX v4</p>
+        </div>
+      </div>
+      <div class="status-pills">
+        <span id="netStatusPill" class="pill pill-online">● Çevrimiçi</span>
+        <span id="modelStatusPill" class="pill pill-warn">Model Bekliyor</span>
+      </div>
+    </header>
+
+    <!-- Offline Model Preloader Bar -->
+    <section class="preload-card" id="preloadCard">
+      <div class="preload-row">
+        <div>
+          <strong id="preloadTitle">Çevrimdışı kullanım için modelleri indir</strong>
+          <div class="preload-sub" id="preloadSub">Toplam 12.5 MB (YOLOv9-t 640 + CCT-s-v2 Global) — Telefona 1 kez kaydedilir.</div>
+        </div>
+        <button type="button" id="btnPreloadModels" class="btn btn-amber">📥 Hazırla</button>
+      </div>
+      <div class="progress-track hidden" id="preloadProgressTrack">
+        <div class="progress-fill" id="preloadProgressFill" style="width: 0%;"></div>
+      </div>
+    </section>
+
+    <!-- Main Tabs -->
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab-btn active" id="tabBtnPhoto" data-tab="photo" role="tab" aria-selected="true">
+        📸 Fotoğraftan Oku
+      </button>
+      <button type="button" class="tab-btn" id="tabBtnCamera" data-tab="camera" role="tab" aria-selected="false">
+        🎥 Canlı Kamera
+      </button>
+    </nav>
+
+    <!-- TAB 1: Photo Upload / Multi-vehicle / Manual Crop -->
+    <main id="tabPhoto" class="tab-panel active">
+      <section class="card">
+        <div class="action-grid">
+          <button type="button" class="btn btn-primary btn-lg" id="btnTakePhoto">
+            📷 Fotoğraf Çek
+          </button>
+          <button type="button" class="btn btn-secondary btn-lg" id="btnPickGallery">
+            🖼️ Galeriden Seç
+          </button>
+        </div>
+        <input type="file" id="inputCameraPhoto" accept="image/*,.heic,.heif" capture="environment" class="hidden">
+        <input type="file" id="inputGalleryPhoto" accept="image/*,.heic,.heif" multiple class="hidden">
+
+        <div class="toggle-row">
+          <label class="switch-label">
+            <input type="checkbox" id="chkDeepScan" checked>
+            <span>Derin Tarama (2×2 Izgara + Eğim Düzeltme)</span>
+          </label>
+          <label class="switch-label">
+            <input type="checkbox" id="chkForceForeign">
+            <span>Yabancı Plaka Modu</span>
+          </label>
+        </div>
+
+        <div class="synth-wrap">
+          <div class="synth-title">🧪 Hızlı Test Örnekleri (1 dokunuşla dene)</div>
+          <div class="synth-chips">
+            <button type="button" class="chip" data-sample="tr_clean">TR • 34 ABC 1234</button>
+            <button type="button" class="chip" data-sample="tr_tilted">Eğik 20° • 06 KMO 789</button>
+            <button type="button" class="chip" data-sample="de_trier">DE • TR AB 123</button>
+            <button type="button" class="chip" data-sample="bg_plate">BG • CB 1234 AB</button>
+            <button type="button" class="chip" data-sample="az_plate">AZ • 99 AA 123</button>
+            <button type="button" class="chip" data-sample="multi_car">Çoklu Araç Kaza</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Multi-photo strip (visible when >1 photo uploaded) -->
+      <section class="card hidden" id="photoQueueCard">
+        <div class="section-head">
+          <span>Yüklenen Fotoğraflar (<span id="photoQueueCount">0</span>)</span>
+          <button type="button" class="btn-link" id="btnScanAllPhotos">Tümünü Tara</button>
+        </div>
+        <div class="thumb-strip" id="photoThumbStrip"></div>
+      </section>
+
+      <!-- Status / Busy banner -->
+      <div id="photoStatusBanner" class="status-banner hidden">
+        <span class="spinner" id="photoSpinner"></span>
+        <span id="photoStatusText">Hazır...</span>
+      </div>
+
+      <!-- Interactive Photo Preview + Manual Crop -->
+      <section class="card hidden" id="previewCard">
+        <div class="section-head">
+          <span id="previewMeta">Fotoğraf Önizleme</span>
+          <div class="preview-tools">
+            <button type="button" class="btn btn-sm" id="btnToggleManualCrop">✂️ Plakayı Elle İşaretle</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnRescanPhoto">🔄 Tekrar Tara</button>
+          </div>
+        </div>
+        <div id="manualCropHint" class="crop-hint hidden">
+          Parmağınızla veya fareyle plakanın etrafına bir dikdörtgen çizin — yalnızca seçilen alan okunacaktır.
+        </div>
+        <div class="canvas-wrap" id="photoCanvasWrap">
+          <canvas id="photoCanvas"></canvas>
+        </div>
+      </section>
+
+      <!-- Detected Results -->
+      <section class="card hidden" id="resultsCard">
+        <div class="section-head">
+          <span>Tespit Edilen Plakalar (<span id="resultsCount">0</span>)</span>
+          <span class="muted-meta" id="resultsTiming"></span>
+        </div>
+        <div id="resultsList" class="results-list"></div>
+      </section>
+    </main>
+
+    <!-- TAB 2: Live Camera Scanner -->
+    <section id="tabCamera" class="tab-panel">
+      <section class="card">
+        <div class="video-wrap">
+          <video id="liveVideo" autoplay playsinline muted></video>
+          <canvas id="liveOverlay"></canvas>
+          <div class="guide-box">
+            <span>Hizalama Kılavuzu (Tam Kare Taranır)</span>
+          </div>
+          <div id="liveLockBanner" class="live-lock hidden"></div>
+        </div>
+
+        <div id="liveZoomWrap" class="zoom-row hidden">
+          <span>🔍</span>
+          <input type="range" id="liveZoomRange" min="1" max="3" step="0.1" value="1">
+          <span id="liveZoomLabel">1.0x</span>
+        </div>
+
+        <div class="live-status" id="liveStatusText">Canlı kamera sekmesi kapalı.</div>
+
+        <div class="action-grid action-grid-3">
+          <button type="button" class="btn btn-primary" id="btnLiveCapture">📸 Dondur &amp; Oku</button>
+          <button type="button" class="btn btn-secondary hidden" id="btnLiveTorch">🔦 Fener</button>
+          <button type="button" class="btn btn-secondary" id="btnLiveRestart">🔄 Yeniden Başlat</button>
+        </div>
+      </section>
+
+      <section class="card hidden" id="liveHistoryCard">
+        <div class="section-head">
+          <span>Canlı Okuma Geçmişi (<span id="liveHistoryCount">0</span>)</span>
+          <button type="button" class="btn-link" id="btnClearLiveHistory">Temizle</button>
+        </div>
+        <div id="liveHistoryList" class="results-list"></div>
+      </section>
+    </section>
+
+    <!-- Collapsible Diagnostics -->
+    <details class="card diag-card">
+      <summary>⚙️ Teknik Durum &amp; Önbellek Tanılama</summary>
+      <div class="diag-grid" id="diagBody">
+        <div><span>Aktif Motor:</span> <strong id="diagEngine">Henüz başlatılmadı</strong></div>
+        <div><span>Tespit Çözünürlüğü:</span> <strong id="diagDetSize">640×640</strong></div>
+        <div><span>Cihaz Önbelleği:</span> <strong id="diagCache">Kontrol ediliyor...</strong></div>
+        <div><span>Son Çalışma:</span> <strong id="diagTiming">-</strong></div>
+      </div>
+      <div class="diag-actions">
+        <button type="button" class="btn btn-sm btn-danger" id="btnClearCache">🗑️ Model Önbelleğini Temizle</button>
+      </div>
+    </details>
+
+    <footer class="footer">
+      Fotoğraflar cihazınızdan <strong>asla</strong> dışarı gönderilmez. Tüm algılama ve okuma işlemleri telefonun tarayıcısında yerel olarak çalışır.
+    </footer>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Scripts -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"
+    integrity="sha384-RPL/K8tc0JVaNWsunkEmCzLeieefvFX2UCRLKLmLVChCI6P+CTKhzqF7VIeCc3Zp" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"
+    integrity="sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F" crossorigin="anonymous"></script>
+  <script src="./alpr_engine.js?v=4" charset="utf-8"></script>
+  <script src="./demo_app.js?v=4" charset="utf-8"></script>
+</body>
+</html>

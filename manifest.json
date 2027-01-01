@@ -1,0 +1,19 @@
+{
+  "name": "KMO Plaka Okuma Demo (v4)",
+  "short_name": "Plaka Demo",
+  "description": "Çevrimdışı çalışan yerel (on-device) yerli ve yabancı araç plaka okuma demosu",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b1220",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
