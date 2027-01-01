@@ -95,7 +95,7 @@
       if (pill) { pill.textContent = 'Model Bekliyor'; pill.className = 'pill pill-warn'; }
       if (card) card.classList.remove('is-ready');
       if (title) title.textContent = 'Çevrimdışı kullanım için modelleri indir';
-      if (sub) sub.textContent = 'Toplam 12.5 MB (YOLOv9-t 640 + CCT-s-v2 Global) — Telefona 1 kez kaydedilir.';
+      if (sub) sub.textContent = 'Toplam 12.5 MB (YOLOv9-t 512 + CCT-s-v2 Global) — Telefona 1 kez kaydedilir.';
       if (btn) btn.textContent = '📥 Hazırla';
       if (diagCache) diagCache.textContent = info.supported ? 'İndirilmedi' : 'Desteklenmiyor';
     }
@@ -354,7 +354,7 @@
     const list = item.results || [];
     $('resultsCount').textContent = String(list.length);
     if (item.timing) {
-      $('resultsTiming').textContent = `${item.timing.totalMs} ms • ${item.timing.tileCount} kare • ${item.engine === 'onnx' ? `YOLOv9-${item.detSize || 640}` : 'Tesseract'}`;
+      $('resultsTiming').textContent = `${item.timing.totalMs} ms • ${item.timing.tileCount} kare • ${item.engine === 'onnx' ? `YOLOv9-${item.detSize || 512}` : 'Tesseract'}`;
     } else {
       $('resultsTiming').textContent = '';
     }
@@ -416,7 +416,7 @@
       try {
         setPhotoBusy(true, `Fotoğraf çözülüyor (${i + 1}/${files.length}): ${f.name}...`);
         const src = await E.loadImageSource(f);
-        const canvas = E.downscaleToCanvas(src, 1600);
+        const canvas = E.downscaleToCanvas(src, 1280);
         if (src && typeof src.close === 'function') src.close();
         const thumbCanvas = E.downscaleToCanvas(canvas, 180);
         const item = {
