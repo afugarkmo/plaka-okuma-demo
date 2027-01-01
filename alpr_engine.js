@@ -587,12 +587,9 @@
     for (let i = 0; i < activeSlots.length; i++) rawText += activeSlots[i].topChar;
 
     const startOffsets = [0];
-    if (allowStripTr) {
-      if (activeSlots.length >= 9 && rawText.startsWith('TR')) {
-        startOffsets.push(2);
-      } else if (activeSlots.length >= 8 && rawText.startsWith('R') && !/^\d/.test(rawText)) {
-        startOffsets.push(1);
-      }
+    // Protect German Trier plates ("TR AB 123"): only strip leading "TR" when followed by 2 digits
+    if (allowStripTr && activeSlots.length >= 9 && rawText.startsWith('TR') && /^\d{2}/.test(rawText.slice(2))) {
+      startOffsets.push(2);
     }
 
     let bestTr = null;
@@ -707,56 +704,99 @@
 
   function decodePlateUniversalFromProbs(slotProbs, regionName, regionProb, topRegions, options) {
     const opts = options || {};
-    const forceForeign = Boolean(opts.forceForeign);
+    const hasBlueStrip = Boolean(opts.hasBlueStrip);
     const active = extractActiveSlots(slotProbs, false);
     if (active.length < 4) return null;
 
     const rawText = active.map(s => s.topChar).join('');
     const hasQwx = active.some(s => (s.topChar === 'Q' || s.topChar === 'W' || s.topChar === 'X') && s.topProb >= 0.58);
-    const foreignRegionStrong = Boolean(
-      regionName &&
-      regionName !== 'Turkey' &&
-      regionName !== 'Unknown' &&
-      regionProb >= 0.45
+    const allowStripTr = (regionName === 'Turkey' || hasBlueStrip);
+    const trCand = decodeTrFromActiveSlots(active, allowStripTr, regionName, regionProb, topRegions);
+    const isExactTrSyntax = Boolean(trCand && trCand.edits === 0 && !hasQwx);
+    const isLikelyAzerbaijan = Boolean(
+      regionName === 'Azerbaijan' &&
+      regionProb >= 0.85 &&
+      !hasBlueStrip &&
+      /^\d{2}[A-Z]{2}\d{3}$/.test(rawText)
     );
 
-    // 1. Force foreign or clearly non-Turkish plate: preserve verbatim, never coerce to TR!
-    if (forceForeign || foreignRegionStrong || hasQwx) {
-      const f = decodeForeignFromActiveSlots(active, regionName, regionProb, topRegions);
-      if (f && f.ocrConf >= 0.40) return f;
+    // 1. Azerbaijan flag plates (white/red/blue/green band, no left blue EU strip) with XX YY ZZZ syntax
+    if (isLikelyAzerbaijan) {
+      const az = decodeForeignFromActiveSlots(active, 'Azerbaijan', regionProb, topRegions);
+      if (az && az.ocrConf >= 0.40) return { ...az, hasBlueStrip };
     }
 
-    // 2. Turkey dominant (or Unknown with very clean TR format)
-    const allowStripTr = (regionName === 'Turkey');
-    const trCand = decodeTrFromActiveSlots(active, allowStripTr, regionName, regionProb, topRegions);
-
-    if (regionName === 'Turkey' && trCand) {
-      // Also check edge-rescued sequence in case a subtle boundary char had moderate PAD prob
-      const rescued = extractActiveSlots(slotProbs, true);
-      if (rescued.length > active.length) {
-        const rTr = decodeTrFromActiveSlots(rescued, true, regionName, regionProb, topRegions);
-        if (rTr && rTr.exact && rTr.minSlotP >= 0.52 && rTr.ocrConf >= 0.72) {
-          return rTr;
+    // 2. Exact Turkish grammar priority (stops EU blue-strip Turkish plates from flipping to Poland/etc.)
+    if (isExactTrSyntax) {
+      const strongForeignOverride = Boolean(
+        regionName &&
+        regionName !== 'Turkey' &&
+        regionName !== 'Unknown' &&
+        regionProb >= 0.90 &&
+        !hasBlueStrip
+      );
+      if (!strongForeignOverride) {
+        if (regionName === 'Turkey' || hasBlueStrip) {
+          const rescued = extractActiveSlots(slotProbs, true);
+          if (rescued.length > active.length) {
+            const rTr = decodeTrFromActiveSlots(rescued, true, regionName, regionProb, topRegions);
+            if (rTr && rTr.exact && rTr.minSlotP >= 0.52 && rTr.ocrConf >= 0.72) {
+              return { ...rTr, isForeign: false, region: 'Turkey', countryLabel: countryLabelFor('Turkey'), hasBlueStrip };
+            }
+          }
         }
-      }
-      return trCand;
-    }
-
-    // 3. Unknown region: accept clean TR plate if 0-1 edit and high confidence
-    if (trCand && trCand.edits <= 1 && trCand.ocrConf >= 0.74 && !hasQwx) {
-      // Guard against Azerbaijan 99 AA 123 being coerced into TR 09 AA 123
-      if (!(rawText.startsWith('99') && trCand.compact.startsWith('09'))) {
-        return trCand;
+        return { ...trCand, isForeign: false, region: 'Turkey', countryLabel: countryLabelFor('Turkey'), hasBlueStrip };
       }
     }
 
-    // 4. Fallback: NEVER discard valid foreign / unlisted plates (Iraq, Syria, Iran, Russia, diplomatic...)
+    // 3. Clearly foreign plate (Q/W/X or confident non-Turkish region head)
+    if (hasQwx || (regionName && regionName !== 'Turkey' && regionName !== 'Unknown' && regionProb >= 0.52)) {
+      const f = decodeForeignFromActiveSlots(active, regionName, regionProb, topRegions);
+      if (f && f.ocrConf >= 0.40) return { ...f, hasBlueStrip };
+    }
+
+    // 4. Strong Turkish match with up to 1 visual edit
+    if (
+      trCand && (
+        regionName === 'Turkey' ||
+        (hasBlueStrip && trCand.edits <= 1 && trCand.ocrConf >= 0.72) ||
+        (trCand.edits <= 1 && trCand.ocrConf >= 0.78 && !(rawText.startsWith('99') && trCand.compact.startsWith('09')))
+      )
+    ) {
+      return { ...trCand, isForeign: false, region: 'Turkey', countryLabel: countryLabelFor('Turkey'), hasBlueStrip };
+    }
+
+    // 5. Unknown / unlisted foreign plates (Iraq, Syria, Iran, Russia, diplomatic...) — never discard!
     const fallbackForeign = decodeForeignFromActiveSlots(active, regionName || 'Unknown', regionProb || 0, topRegions);
     if (fallbackForeign && fallbackForeign.ocrConf >= 0.40) {
-      return fallbackForeign;
+      return { ...fallbackForeign, hasBlueStrip };
     }
 
-    return trCand || null;
+    return trCand ? { ...trCand, hasBlueStrip } : null;
+  }
+
+  function detectLeftBlueStrip(canvas) {
+    if (!canvas || canvas.width < 32 || canvas.height < 16) return { hasBlueStrip: false, blueCols: 0 };
+    const w = canvas.width;
+    const h = canvas.height;
+    const scanW = Math.min(w, Math.max(12, Math.floor(w * 0.22)));
+    const y0 = Math.floor(h * 0.06);
+    const y1 = Math.max(y0 + 1, Math.floor(h * 0.94));
+    const colH = y1 - y0;
+    const data = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, y0, scanW, colH).data;
+    let blueCols = 0;
+    for (let x = 0; x < scanW; x++) {
+      let bluePx = 0;
+      for (let y = 0; y < colH; y++) {
+        const idx = (y * scanW + x) * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        if (b > 80 && (b - r) > 32 && (b - g) > 14) bluePx++;
+      }
+      if (bluePx >= colH * 0.38) blueCols++;
+    }
+    return { hasBlueStrip: blueCols >= 4, blueCols };
   }
 
   /* ==========================================================================
@@ -826,7 +866,7 @@
   function downscaleToCanvas(source, maxDim) {
     const srcW = source.videoWidth || source.naturalWidth || source.width;
     const srcH = source.videoHeight || source.naturalHeight || source.height;
-    const limit = maxDim || 2400;
+    const limit = maxDim || 1600;
     const longest = Math.max(srcW, srcH);
     const scale = longest > limit ? limit / longest : 1;
     const dw = Math.max(16, Math.round(srcW * scale));
@@ -943,8 +983,8 @@
     const sh = Math.min(srcH - sy, Math.ceil(box.height + padY * 2));
     if (sw < 16 || sh < 12) return { angleDeg: 0, strength: 0 };
 
-    const aw = 160;
-    const ah = Math.max(36, Math.round((sh / sw) * aw));
+    const aw = 120;
+    const ah = Math.max(30, Math.round((sh / sw) * aw));
     const c = document.createElement('canvas');
     c.width = aw;
     c.height = ah;
@@ -1001,7 +1041,7 @@
     return { angleDeg: rawAngle, strength };
   }
 
-  function renderPlateCropCanvas(sourceCanvas, box, opts) {
+  function renderPlateCropCanvas(sourceCanvas, box, opts, reuseCanvas) {
     const o = opts || {};
     const outW = o.outW || OCR_W;
     const outH = o.outH || OCR_H;
@@ -1010,9 +1050,9 @@
     const angleDeg = o.angleDeg || 0;
     const mode = o.mode || 'raw';
 
-    const target = document.createElement('canvas');
-    target.width = outW;
-    target.height = outH;
+    const target = reuseCanvas || document.createElement('canvas');
+    if (target.width !== outW) target.width = outW;
+    if (target.height !== outH) target.height = outH;
     const tctx = target.getContext('2d', { willReadFrequently: true });
     tctx.fillStyle = '#000';
     tctx.fillRect(0, 0, outW, outH);
@@ -1173,11 +1213,14 @@
     tesseractPromise: null,
     detCanvas: null,
     ocrCanvas: null,
+    _detInputBuf: null,
+    _ocrRgbBuf: null,
 
     PLATE_REGIONS,
     REGION_TO_COUNTRY_LABEL,
     countryLabelFor,
     formatForeignPlate,
+    detectLeftBlueStrip,
     decodePlateUniversalFromProbs,
     estimatePlateTiltAngle,
     loadImageSource,
@@ -1345,7 +1388,11 @@
 
       const rgba = dctx.getImageData(0, 0, S, S).data;
       const planeSize = S * S;
-      const inputData = new Float32Array(3 * planeSize);
+      const needed = 3 * planeSize;
+      if (!this._detInputBuf || this._detInputBuf.length !== needed) {
+        this._detInputBuf = new Float32Array(needed);
+      }
+      const inputData = this._detInputBuf;
       const inv255 = 1.0 / 255.0;
       for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
         inputData[p] = rgba[i] * inv255;
@@ -1406,29 +1453,19 @@
       const o = opts || {};
       const w = sourceCanvas.width;
       const h = sourceCanvas.height;
-      const deepScan = o.deepScan !== false;
+      const forceFullGrid = Boolean(o.forceFullGrid);
       const thr = typeof o.scoreThreshold === 'number' ? o.scoreThreshold : 0.20;
 
       if (typeof onProgress === 'function') onProgress('Tam kare taranıyor...');
       const allBoxes = await this.detectPlatesOnnx(sourceCanvas, thr);
       let tileCount = 1;
 
-      // Always run 5 overlapping tiles on wide photos so distant 2nd/3rd cars aren't missed
-      if (deepScan && Math.max(w, h) >= 850) {
-        const tw = Math.floor(w * 0.58);
-        const th = Math.floor(h * 0.58);
-        const tiles = [
-          { x: 0, y: 0, width: tw, height: th },
-          { x: w - tw, y: 0, width: tw, height: th },
-          { x: 0, y: h - th, width: tw, height: th },
-          { x: w - tw, y: h - th, width: tw, height: th },
-          { x: Math.floor(w * 0.20), y: Math.floor(h * 0.20), width: Math.floor(w * 0.60), height: Math.floor(h * 0.60) }
-        ];
+      const runTiles = async (tiles, label) => {
         for (let t = 0; t < tiles.length; t++) {
           const tl = tiles[t];
           if (tl.width < 60 || tl.height < 60) continue;
           if (typeof onProgress === 'function') {
-            onProgress(`Çoklu araç ızgara taraması (${t + 1}/${tiles.length})...`);
+            onProgress(`${label} (${t + 1}/${tiles.length})...`);
           }
           const tileCanvas = document.createElement('canvas');
           tileCanvas.width = tl.width;
@@ -1447,6 +1484,34 @@
             });
           }
         }
+      };
+
+      if (forceFullGrid && Math.max(w, h) >= 850) {
+        const tw = Math.floor(w * 0.58);
+        const th = Math.floor(h * 0.58);
+        await runTiles([
+          { x: 0, y: 0, width: tw, height: th },
+          { x: w - tw, y: 0, width: tw, height: th },
+          { x: 0, y: h - th, width: tw, height: th },
+          { x: w - tw, y: h - th, width: tw, height: th },
+          { x: Math.floor(w * 0.20), y: Math.floor(h * 0.20), width: Math.floor(w * 0.60), height: Math.floor(h * 0.60) }
+        ], 'Çoklu araç ızgara taraması');
+      } else if (Math.max(w, h) >= 850) {
+        // Smart adaptive mode: skip extra tiles if full-frame already got a crisp plate
+        const maxScore = allBoxes.length > 0 ? allBoxes[0].score : 0;
+        const maxW = allBoxes.reduce((m, b) => Math.max(m, b.width), 0);
+        const solidHit = allBoxes.length > 0 && maxScore >= 0.40 && maxW >= w * 0.085;
+        if (!solidHit) {
+          await runTiles([
+            { x: 0, y: Math.floor(h * 0.22), width: Math.floor(w * 0.60), height: Math.floor(h * 0.72) },
+            { x: w - Math.floor(w * 0.60), y: Math.floor(h * 0.22), width: Math.floor(w * 0.60), height: Math.floor(h * 0.72) }
+          ], 'Uzak plaka taraması');
+          if (allBoxes.length === 0) {
+            await runTiles([
+              { x: Math.floor(w * 0.18), y: Math.floor(h * 0.04), width: Math.floor(w * 0.64), height: Math.floor(h * 0.58) }
+            ], 'Üst merkez taraması');
+          }
+        }
       }
 
       const merged = applyNMS(allBoxes, 0.42).slice(0, 8);
@@ -1455,6 +1520,13 @@
 
     async readSingleCropOnnx(sourceCanvas, box, cropOpts, decodeOpts) {
       if (!this.ocrSession || typeof global.ort === 'undefined') return null;
+      if (!this.ocrCanvas) {
+        this.ocrCanvas = document.createElement('canvas');
+        this.ocrCanvas.width = OCR_W;
+        this.ocrCanvas.height = OCR_H;
+      }
+      // First render raw crop to detect true left blue TR/EU strip before any lighting transform
+      const mode = cropOpts.mode || 'raw';
       const c = renderPlateCropCanvas(sourceCanvas, box, {
         outW: OCR_W,
         outH: OCR_H,
@@ -1463,11 +1535,21 @@
         padLeft: cropOpts.padLeft,
         padRight: cropOpts.padRight,
         angleDeg: cropOpts.angleDeg || 0,
-        mode: cropOpts.mode || 'raw'
-      });
+        mode: 'raw'
+      }, this.ocrCanvas);
+      const blueInfo = (decodeOpts && typeof decodeOpts.hasBlueStrip === 'boolean')
+        ? { hasBlueStrip: decodeOpts.hasBlueStrip }
+        : detectLeftBlueStrip(c);
+      if (mode !== 'raw') {
+        applyLightingMode(c, mode);
+      }
 
       const rgba = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, OCR_W, OCR_H).data;
-      const rgb = new Uint8Array(OCR_W * OCR_H * 3);
+      const rgbLen = OCR_W * OCR_H * 3;
+      if (!this._ocrRgbBuf || this._ocrRgbBuf.length !== rgbLen) {
+        this._ocrRgbBuf = new Uint8Array(rgbLen);
+      }
+      const rgb = this._ocrRgbBuf;
       for (let i = 0, p = 0; i < rgba.length; i += 4, p += 3) {
         rgb[p] = rgba[i];
         rgb[p + 1] = rgba[i + 1];
@@ -1511,12 +1593,15 @@
         }
       }
 
-      const decoded = decodePlateUniversalFromProbs(slotProbs, regionName, regionProb, topRegions, decodeOpts);
+      const decoded = decodePlateUniversalFromProbs(slotProbs, regionName, regionProb, topRegions, {
+        ...(decodeOpts || {}),
+        hasBlueStrip: blueInfo.hasBlueStrip
+      });
       if (!decoded) return null;
       return {
         ...decoded,
         angleDeg: cropOpts.angleDeg || 0,
-        variantUsed: `${cropOpts.mode || 'raw'} pad=${(cropOpts.padX || 0).toFixed(2)} ang=${cropOpts.angleDeg || 0}°`,
+        variantUsed: `${mode} pad=${(cropOpts.padX || 0).toFixed(2)} ang=${cropOpts.angleDeg || 0}°`,
         _cropOpts: cropOpts
       };
     },
@@ -1524,16 +1609,16 @@
     async readBoxMultiVariantOnnx(sourceCanvas, box, options) {
       const opts = options || {};
       const deepTta = opts.deepTta !== false;
-      const decodeOpts = { forceForeign: Boolean(opts.forceForeign) };
 
       const tilt = box ? estimatePlateTiltAngle(sourceCanvas, box) : { angleDeg: 0, strength: 0 };
       const estAngle = tilt.angleDeg || 0;
+      const baseAngle = Math.abs(estAngle) >= 6 ? estAngle : 0;
 
-      // Phase 1: ALWAYS evaluate BOTH tight AND wide horizontal crops (fixes premature truncation!)
+      // Phase 1: ALWAYS evaluate tight AND wide horizontal crops (deskewed upfront if tilted!)
       const phase1 = box
         ? [
-            { padX: 0.06, padY: 0.06, angleDeg: 0, mode: 'raw' },
-            { padX: 0.16, padY: 0.10, angleDeg: 0, mode: 'raw' }
+            { padX: 0.07, padY: 0.07, angleDeg: baseAngle, mode: 'raw' },
+            { padX: 0.16, padY: 0.10, angleDeg: baseAngle, mode: 'raw' }
           ]
         : [
             { padX: 0, padY: 0, angleDeg: 0, mode: 'raw' },
@@ -1541,49 +1626,57 @@
           ];
 
       const allReads = [];
-      const evalList = async (list) => {
+      const evalList = async (list, earlyStop) => {
         for (let i = 0; i < list.length; i++) {
-          const r = await this.readSingleCropOnnx(sourceCanvas, box, list[i], decodeOpts);
+          const r = await this.readSingleCropOnnx(sourceCanvas, box, list[i], {});
           if (r) allReads.push(r);
+          if (earlyStop && earlyStop()) break;
         }
       };
 
-      await evalList(phase1);
+      await evalList(phase1, null);
 
       const getCurrentBest = () => this.selectBestCompleteCandidate(allReads);
       let curBest = getCurrentBest();
-      const uniquePhase1 = new Set(allReads.map(r => r.compact));
 
-      // Phase 2: Deskew, wider pad, and lighting recovery
-      const needPhase2 = deepTta && box && (
-        Math.abs(estAngle) >= 5 ||
-        uniquePhase1.size !== 1 ||
-        !curBest ||
-        curBest.ocrConf < 0.88 ||
-        curBest.minSlotP < 0.72
+      // Agreement early exit (only AFTER both tight & wide crops agree!)
+      const phase1Agreed = (
+        allReads.length === 2 &&
+        allReads[0].compact === allReads[1].compact &&
+        curBest &&
+        curBest.ocrConf >= 0.84 &&
+        curBest.minSlotP >= 0.68
       );
 
-      if (needPhase2) {
+      // Phase 2: fallback lighting/padding variants only on disagreement or low confidence
+      if (deepTta && box && !phase1Agreed) {
         const phase2 = [];
-        if (Math.abs(estAngle) >= 5) {
-          phase2.push({ padX: 0.12, padY: 0.10, angleDeg: estAngle, mode: 'raw' });
-          phase2.push({ padX: 0.18, padY: 0.12, angleDeg: estAngle, mode: 'contrast' });
+        if (baseAngle !== 0) {
+          phase2.push({ padX: 0.12, padY: 0.09, angleDeg: 0, mode: 'raw' });
         }
-        phase2.push({ padX: 0.24, padY: 0.12, angleDeg: estAngle, mode: 'raw' });
-        phase2.push({ padX: 0.14, padY: 0.10, angleDeg: estAngle, mode: 'anti-glare' });
-        phase2.push({ padX: 0.14, padY: 0.10, angleDeg: estAngle, mode: 'shadow-lift' });
-        await evalList(phase2);
+        phase2.push({ padX: 0.23, padY: 0.12, angleDeg: baseAngle, mode: 'raw' });
+        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'anti-glare' });
+        phase2.push({ padX: 0.13, padY: 0.10, angleDeg: baseAngle, mode: 'shadow-lift' });
+        await evalList(phase2, () => {
+          const b = getCurrentBest();
+          return Boolean(b && b.count >= 2 && b.ocrConf >= 0.88 && b.minSlotP >= 0.72);
+        });
         curBest = getCurrentBest();
       }
 
-      // Phase 3: Angle sweep when still low confidence or unreadable
-      const needPhase3 = deepTta && box && (
-        !curBest || curBest.ocrConf < 0.78 || curBest.minSlotP < 0.65
-      );
-      if (needPhase3) {
-        const sweep = [-12, 12, -24, 24].filter(a => Math.abs(a - estAngle) >= 5);
-        await evalList(sweep.map(a => ({ padX: 0.16, padY: 0.12, angleDeg: a, mode: 'contrast' })));
+      // Phase 3: angle sweep only when still low confidence or unreadable
+      if (deepTta && box && (!curBest || curBest.ocrConf < 0.76 || curBest.minSlotP < 0.62)) {
+        const sweep1 = [-14, 14].filter(a => Math.abs(a - baseAngle) >= 5);
+        await evalList(sweep1.map(a => ({ padX: 0.16, padY: 0.12, angleDeg: a, mode: 'contrast' })), () => {
+          const b = getCurrentBest();
+          return Boolean(b && b.ocrConf >= 0.84 && b.minSlotP >= 0.68);
+        });
         curBest = getCurrentBest();
+        if (!curBest) {
+          const sweep2 = [-24, 24].filter(a => Math.abs(a - baseAngle) >= 5);
+          await evalList(sweep2.map(a => ({ padX: 0.16, padY: 0.12, angleDeg: a, mode: 'contrast' })), null);
+          curBest = getCurrentBest();
+        }
       }
 
       if (!curBest) return null;
@@ -1625,19 +1718,30 @@
         if (!key) continue;
         let entry = byCompact.get(key);
         if (!entry) {
-          entry = { best: r, count: 0, totalConf: 0 };
+          entry = { best: r, count: 0, totalConf: 0, confirmedTr: false, sawBlueStrip: false };
           byCompact.set(key, entry);
         }
         entry.count++;
         entry.totalConf += r.ocrConf;
+        if (r.hasBlueStrip) entry.sawBlueStrip = true;
+        if (r.isForeign === false && r.edits === 0) entry.confirmedTr = true;
         if (r.score > entry.best.score) entry.best = r;
       }
 
-      const entries = Array.from(byCompact.values()).map(e => ({
-        ...e.best,
-        count: e.count,
-        rank: e.best.score + Math.min(0.22, (e.count - 1) * 0.08) + (e.best.exact ? 0.05 : 0)
-      }));
+      const entries = Array.from(byCompact.values()).map(e => {
+        const base = { ...e.best };
+        if (e.confirmedTr && base.isForeign) {
+          base.isForeign = false;
+          base.region = 'Turkey';
+          base.countryLabel = countryLabelFor('Turkey');
+        }
+        if (e.sawBlueStrip) base.hasBlueStrip = true;
+        return {
+          ...base,
+          count: e.count,
+          rank: base.score + Math.min(0.22, (e.count - 1) * 0.08) + (base.exact ? 0.05 : 0)
+        };
+      });
 
       // Apply substring dominance: if B strictly contains A and is confident, boost B & penalize truncated A
       for (let i = 0; i < entries.length; i++) {

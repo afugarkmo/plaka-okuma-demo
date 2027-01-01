@@ -295,6 +295,7 @@
             </div>
             <div class="badge-row">
               <span class="badge ${countryClass}">${flag} ${esc(r.countryLabel || r.region || 'Bilinmeyen')}${regPct}</span>
+              ${!r.isForeign && r.hasBlueStrip ? `<span class="badge badge-metric">TR Şeridi</span>` : ''}
               <span class="badge badge-metric">OCR %${ocrPct}</span>
               <span class="badge badge-metric">Det %${detPct}</span>
               <span class="badge badge-metric">${esc(tiltTxt)}</span>
@@ -375,8 +376,7 @@
       const res = await E.recognizeFromCanvas(
         item.canvas,
         {
-          deepScan: Boolean($('chkDeepScan') && $('chkDeepScan').checked),
-          forceForeign: Boolean($('chkForceForeign') && $('chkForceForeign').checked)
+          forceFullGrid: Boolean($('chkMultiCarGrid') && $('chkMultiCarGrid').checked)
         },
         (msg) => setPhotoBusy(true, msg)
       );
@@ -416,7 +416,7 @@
       try {
         setPhotoBusy(true, `Fotoğraf çözülüyor (${i + 1}/${files.length}): ${f.name}...`);
         const src = await E.loadImageSource(f);
-        const canvas = E.downscaleToCanvas(src, 2400);
+        const canvas = E.downscaleToCanvas(src, 1600);
         if (src && typeof src.close === 'function') src.close();
         const thumbCanvas = E.downscaleToCanvas(canvas, 180);
         const item = {
@@ -511,7 +511,7 @@
       const res = await E.recognizeManualCrop(
         item.canvas,
         rect,
-        { forceForeign: Boolean($('chkForceForeign') && $('chkForceForeign').checked) },
+        {},
         (m) => setPhotoBusy(true, m)
       );
       if (res.candidates && res.candidates.length > 0) {
@@ -730,8 +730,7 @@
         let best = null;
         for (let i = 0; i < top.length; i++) {
           const r = await E.readBoxMultiVariantOnnx(frame, top[i], {
-            deepTta: false,
-            forceForeign: Boolean($('chkForceForeign') && $('chkForceForeign').checked)
+            deepTta: false
           });
           labels.push(r ? r.plate : 'Plaka');
           if (r && (!best || r.ocrConf > best.ocrConf)) best = r;
